@@ -1,11 +1,34 @@
 import io
 import os
+import hmac
 import streamlit as st
 from google import genai
 from pydantic import BaseModel
 from docx import Document
 
-# 1. Define your 10-column Action Item structure
+# 1. Streamlit Page Setup
+st.set_page_config(page_title="Meeting Minutes Generator", page_icon="📝", layout="wide")
+
+# 2. Password Authentication Gate
+def check_password():
+    if st.session_state.get("password_correct", False):
+        return True
+
+    st.title("🔒 Protected App")
+    password_input = st.text_input("Enter password to access the Minutes Generator", type="password")
+
+    if st.button("Login", type="primary"):
+        if hmac.compare_digest(password_input, st.secrets["APP_PASSWORD"]):
+            st.session_state["password_correct"] = True
+            st.rerun()
+        else:
+            st.error("Incorrect password. Please try again.")
+    return False
+
+if not check_password():
+    st.stop()
+
+# 3. Define your 10-column Action Item structure
 class ActionItem(BaseModel):
     date: str
     project: str
@@ -25,18 +48,15 @@ class MeetingMinutes(BaseModel):
     discussion_highlights: list[str]
     action_items: list[ActionItem]
 
-# 2. Streamlit Page Setup
-st.set_page_config(page_title="Meeting Minutes Generator", page_icon="📝", layout="wide")
+# 4. Main App UI
 st.title("📝 Meeting Minutes Generator")
 st.write("Upload a meeting transcript (.docx, .txt, or .vtt) to generate structured Word minutes with a 10-column action item tracker.")
 
-# 3. File Uploader (supports .docx, .txt, and .vtt)
 uploaded_file = st.file_uploader("Upload Transcript", type=["docx", "txt", "vtt"])
 
 if uploaded_file is not None:
     _, file_extension = os.path.splitext(uploaded_file.name)
     
-    # Extract text from .docx or plain text files
     if file_extension.lower() == ".docx":
         input_doc = Document(uploaded_file)
         transcript_text = "\n".join([para.text for para in input_doc.paragraphs])
@@ -68,7 +88,7 @@ if uploaded_file is not None:
                 )
                 minutes: MeetingMinutes = response.parsed
 
-                # 4. Build Word Document in memory
+                # 5. Build Word Document in memory
                 out_doc = Document()
                 out_doc.add_heading(minutes.meeting_title, level=0)
 
