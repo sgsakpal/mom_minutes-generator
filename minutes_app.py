@@ -1,17 +1,12 @@
 import hmac
 import streamlit as st
 from mom_app import render_transcript_app
-from mom_live import render_live_app, render_standalone_recorder
+from mom_live import render_live_app
 
 # 1. Page Setup
 st.set_page_config(page_title="Minutes App", page_icon="📝", layout="wide")
 
-# 2. If opened as the Top-Level HTTPS Recorder Popup (?recorder=1), render recorder immediately
-if st.query_params.get("recorder") == "1":
-    render_standalone_recorder()
-    st.stop()
-
-# 3. Shared Password Gate
+# 2. Shared Password Gate
 def check_password():
     if st.session_state.get("password_correct", False):
         return True
@@ -30,7 +25,7 @@ def check_password():
 if not check_password():
     st.stop()
 
-# 4. Top Requirement Selector
+# 3. Top Requirement Selector
 selected_app = st.radio(
     "Select Requirement:",
     [
