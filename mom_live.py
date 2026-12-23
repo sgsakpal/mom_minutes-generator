@@ -23,6 +23,7 @@ class ActionItem(BaseModel):
 
 class MeetingMinutes(BaseModel):
     meeting_title: str
+    participants: list[str]
     transcript: str
     overview: str
     key_decisions: list[str]
@@ -32,6 +33,9 @@ class MeetingMinutes(BaseModel):
 def build_docx(minutes: MeetingMinutes) -> io.BytesIO:
     out_doc = Document()
     out_doc.add_heading(minutes.meeting_title, level=0)
+
+    if minutes.participants:
+        out_doc.add_paragraph(f"Participants / Speakers: {', '.join(minutes.participants)}")
 
     out_doc.add_heading("1. Meeting Overview", level=1)
     out_doc.add_paragraph(minutes.overview)
@@ -65,18 +69,62 @@ def build_docx(minutes: MeetingMinutes) -> io.BytesIO:
     buf.seek(0)
     return buf
 
+def rename_speaker_in_minutes(minutes: MeetingMinutes, old_label: str, new_name: str) -> MeetingMinutes:
+    """Replaces a speaker label (e.g., 'Speaker 1') with an actual name across all fields without calling the API."""
+    if not old_label.strip() or not new_name.strip():
+        return minutes
+
+    updated_transcript = minutes.transcript.replace(old_label, new_name)
+    updated_overview = minutes.overview.replace(old_label, new_name)
+    updated_decisions = [d.replace(old_label, new_name) for d in minutes.key_decisions]
+    updated_highlights = [h.replace(old_label, new_name) for h in minutes.discussion_highlights]
+
+    updated_actions = []
+    for act in minutes.action_items:
+        act_dict = act.model_dump()
+        act_dict["owners"] = act_dict["owners"].replace(old_label, new_name)
+        act_dict["item"] = act_dict["item"].replace(old_label, new_name)
+        act_dict["remarks"] = act_dict["remarks"].replace(old_label, new_name)
+        updated_actions.append(ActionItem(**act_dict))
+
+    updated_participants = [
+        new_name if p.strip() == old_label.strip() else p for p in minutes.participants
+    ]
+    if new_name not in updated_participants:
+        updated_participants.append(new_name)
+
+    return MeetingMinutes(
+        meeting_title=minutes.meeting_title,
+        participants=updated_participants,
+        transcript=updated_transcript,
+        overview=updated_overview,
+        key_decisions=updated_decisions,
+        discussion_highlights=updated_highlights,
+        action_items=updated_actions,
+    )
+
 def process_or_merge_audio(
     audio_bytes: bytes,
     mime_type: str = "audio/wav",
     existing_minutes: MeetingMinutes | None = None,
+    speaker_hints: str = "",
 ) -> MeetingMinutes:
     client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
 
+    speaker_instruction = (
+        f"KNOWN SPEAKERS / PARTICIPANTS IN THIS MEETING: {speaker_hints}. "
+        "Use these names whenever you can identify them by voice, context, or when someone addresses them by name. "
+        "For any unidentified voices, label them clearly as 'Speaker 1', 'Speaker 2', etc."
+        if speaker_hints.strip()
+        else "Identify distinct speakers as 'Speaker 1', 'Speaker 2', etc., unless their names are spoken during the conversation."
+    )
+
     if existing_minutes is None:
-        prompt = """
+        prompt = f"""
         Listen carefully to this meeting audio recording and perform two tasks:
-        1. Transcribe everything spoken in the recording accurately into the 'transcript' field (identify speakers as Speaker 1, Speaker 2, etc., if multiple voices are heard).
-        2. Convert the discussion into formal Minutes of Meeting with a title, overview, key decisions, discussion highlights, and all action items.
+        1. {speaker_instruction} Transcribe everything spoken accurately into the 'transcript' field with speaker labels before each turn (e.g., 'Sagar: ...' or 'Speaker 1: ...').
+        2. List all identified participants/speakers in the 'participants' field.
+        3. Convert the discussion into formal Minutes of Meeting with a title, overview, key decisions, discussion highlights, and all action items.
         For each action item, populate: Date, Project, Category, Item, Owner(s), Status, Version, Priority, Target Date, and Remarks.
         Use 'TBD' if any field is not mentioned.
         """
@@ -88,9 +136,13 @@ def process_or_merge_audio(
         EXISTING MINUTES (JSON):
         {existing_json}
 
+        SPEAKER CONTEXT:
+        {speaker_instruction}
+
         INSTRUCTIONS:
-        1. Transcribe the NEW audio recording accurately. Append this new transcription chronologically to the existing 'transcript' field (separated by a newline and a '[--- Next Segment ---]' marker).
-        2. Merge the new discussion into the existing Minutes:
+        1. Transcribe the NEW audio recording accurately with speaker labels. Append this new transcription chronologically to the existing 'transcript' field (separated by a newline and a '[--- Next Segment ---]' marker).
+        2. Update the 'participants' list with any newly identified speakers.
+        3. Merge the new discussion into the existing Minutes:
            - Keep or refine the 'meeting_title' and update the 'overview' so it covers the entire meeting so far.
            - Keep all previous 'key_decisions' and 'discussion_highlights', and add any new ones from this segment (avoid duplicates).
            - Keep all previous 'action_items' and append any new action items (or update status/owner/deadline if an existing item was clarified in the new recording).
@@ -135,9 +187,10 @@ def render_live_app():
     st.session_state.setdefault("live_minutes", None)
     st.session_state.setdefault("live_tokens", 0)
     st.session_state.setdefault("segment_count", 1)
-    st.session_state.setdefault("audio_segments", [])  # Stores list of (bytes, mime_type)
+    st.session_state.setdefault("audio_segments", [])
     st.session_state.setdefault("last_pushed_at", None)
     st.session_state.setdefault("auto_push_enabled", True)
+    st.session_state.setdefault("speaker_hints", "")
 
     # Top Control Bar: Interval Settings & Start Fresh Button
     ctrl1, ctrl2, ctrl3 = st.columns([1.5, 1.5, 1])
@@ -163,6 +216,13 @@ def render_live_app():
             st.session_state["last_pushed_at"] = None
             st.rerun()
 
+    # Speaker / Participant Name Input Box
+    st.session_state["speaker_hints"] = st.text_input(
+        "👥 Name Speakers / Participants (Optional — helps AI label voices & action owners accurately)",
+        value=st.session_state["speaker_hints"],
+        placeholder="e.g., Sagar (Lead), Priya (Backend), Rahul (QA)",
+    )
+
     st.divider()
 
     # Capture Mode Selector
@@ -180,11 +240,10 @@ def render_live_app():
 
     if mode == "🎤 Native Mic Recorder (Built-in Streamlit)":
         if existing_m is None:
-            st.info(f"**Recording Segment #{seg_num}:** Record your meeting audio below, then click **Generate Minutes**.")
+            st.info(f"**Recording Segment #{seg_num}:** Record your meeting audio below, then click **Generate Initial Minutes**.")
         else:
             st.success(f"**Ready for Segment #{seg_num}:** Record the next part of your meeting below to **merge** into your existing minutes.")
 
-        # Dynamic key resets the mic widget cleanly whenever you click "Add New Recording"
         audio_val = st.audio_input(f"Record Audio (Segment #{seg_num})", key=f"mic_recorder_seg_{seg_num}")
 
         if audio_val is not None:
@@ -194,13 +253,14 @@ def render_live_app():
                 else f"➕ Merge Segment #{seg_num} into Existing Minutes"
             )
             if st.button(btn_label, type="primary"):
-                with st.spinner("Transcribing and merging into minutes..."):
+                with st.spinner("Transcribing speakers and merging into minutes..."):
                     try:
                         raw_bytes = audio_val.getvalue()
                         merged = process_or_merge_audio(
                             raw_bytes,
                             mime_type="audio/wav",
                             existing_minutes=existing_m,
+                            speaker_hints=st.session_state["speaker_hints"],
                         )
                         st.session_state["live_minutes"] = merged
                         st.session_state["audio_segments"].append((raw_bytes, "audio/wav"))
@@ -212,7 +272,6 @@ def render_live_app():
         st.caption(
             f"Click **Start Recording (Segment #{seg_num})**, pick your **Teams/Zoom tab or Entire Screen**, and check **'Also share system/tab audio'**."
         )
-        # Browser MediaRecorder with built-in interval chunk reminder timer
         recorder_html = f"""
         <div style="font-family: sans-serif; padding: 14px; border: 1px solid #444; border-radius: 8px; background: #1e1e1e; color: white;">
             <button id="startBtn" style="padding: 8px 16px; background: #ff4b4b; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold;">
@@ -310,7 +369,7 @@ def render_live_app():
                 else f"➕ Merge Segment #{seg_num} into Existing Minutes"
             )
             if st.button(btn_label, type="primary"):
-                with st.spinner("Transcribing and merging into minutes..."):
+                with st.spinner("Transcribing speakers and merging into minutes..."):
                     try:
                         mime_map = {"webm": "audio/webm", "wav": "audio/wav", "mp3": "audio/mp3", "m4a": "audio/mp4"}
                         ext = recorded_file.name.split(".")[-1].lower()
@@ -321,6 +380,7 @@ def render_live_app():
                             raw_bytes,
                             mime_type=mime_type,
                             existing_minutes=existing_m,
+                            speaker_hints=st.session_state["speaker_hints"],
                         )
                         st.session_state["live_minutes"] = merged
                         st.session_state["audio_segments"].append((raw_bytes, mime_type))
@@ -329,7 +389,7 @@ def render_live_app():
                         st.error(f"Error processing audio: {e}")
 
     # ==========================================================================
-    # AUTO-PUSHING LIVE SCREEN DISPLAY (Refreshes on your chosen interval)
+    # AUTO-PUSHING LIVE SCREEN DISPLAY
     # ==========================================================================
     run_interval = interval_sec if st.session_state["auto_push_enabled"] else None
 
@@ -355,6 +415,29 @@ def render_live_app():
                 st.session_state["segment_count"] += 1
                 st.rerun()
 
+        # Quick Speaker Rename Tool (Updates Transcript, Action Owners & Word Doc instantly)
+        with st.expander("✏️ Rename Speakers / Add Participant Names (Instant Update)", expanded=False):
+            r1, r2, r3 = st.columns([1.2, 1.2, 0.8])
+            with r1:
+                detected_options = m.participants if m.participants else ["Speaker 1", "Speaker 2"]
+                old_speaker = st.text_input(
+                    "Current Speaker Label in Transcript",
+                    value=detected_options[0] if detected_options else "Speaker 1",
+                    help=f"Detected labels: {', '.join(detected_options)}",
+                )
+            with r2:
+                new_speaker = st.text_input(
+                    "Replace With Actual Name",
+                    placeholder="e.g., Sagar",
+                )
+            with r3:
+                st.write("")
+                st.write("")
+                if st.button("Apply Name", use_container_width=True):
+                    if old_speaker and new_speaker:
+                        st.session_state["live_minutes"] = rename_speaker_in_minutes(m, old_speaker, new_speaker)
+                        st.rerun()
+
         # Side-by-Side View: What Was Recorded vs. What Was Discussed
         col_rec, col_disc = st.columns([1, 1.4], gap="large")
 
@@ -368,12 +451,14 @@ def render_live_app():
                 "Merged Verbatim Transcript",
                 value=m.transcript,
                 height=380,
-                key=f"transcript_view_{len(m.transcript)}",
+                key=f"transcript_view_{hash(m.transcript)}",
             )
 
         with col_disc:
             st.subheader("📋 What Was Discussed (Merged Minutes)")
             st.markdown(f"### {m.meeting_title}")
+            if m.participants:
+                st.caption(f"**Participants / Speakers:** {', '.join(m.participants)}")
             st.markdown(f"**Overview:** {m.overview}")
 
             st.markdown("**Key Decisions Made**")
@@ -397,7 +482,7 @@ def render_live_app():
             data=docx_buf,
             file_name="Merged_Meeting_Minutes.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            key=f"dl_merged_{len(st.session_state.get('audio_segments', []))}",
+            key=f"dl_merged_{hash(m.transcript)}",
         )
 
     auto_push_minutes_display()
