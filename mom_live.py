@@ -1,7 +1,9 @@
 import io
 import time
+import base64
 from datetime import datetime
 import streamlit as st
+import streamlit.components.v1 as components
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
@@ -103,7 +105,7 @@ def rename_speaker_in_minutes(minutes: MeetingMinutes, old_label: str, new_name:
 
 def process_or_merge_audio(
     audio_bytes: bytes,
-    mime_type: str = "audio/wav",
+    mime_type: str = "audio/webm",
     existing_minutes: MeetingMinutes | None = None,
     speaker_hints: str = "",
 ) -> MeetingMinutes:
@@ -120,7 +122,7 @@ def process_or_merge_audio(
     if existing_minutes is None:
         prompt = f"""
         Listen carefully to this meeting audio recording and perform two tasks:
-        1. {speaker_instruction} Transcribe everything spoken accurately into the 'transcript' field with speaker labels before each turn (e.g., 'Satish: ...' or 'Speaker 1: ...'). If the clip is silent, write '[Silence]'.
+        1. {speaker_instruction} Transcribe everything spoken accurately into the 'transcript' field with speaker labels before each turn (e.g., 'Satish: ...' or 'Speaker 1: ...'). If the clip is silent or background noise only, write '[Silence]'.
         2. List all identified participants/speakers in the 'participants' field.
         3. Convert the discussion into formal Minutes of Meeting with a title, overview, key decisions, discussion highlights, and all action items.
         For each action item, populate: Date, Project, Category, Item, Owner(s), Status, Version, Priority, Target Date, and Remarks.
@@ -129,7 +131,7 @@ def process_or_merge_audio(
     else:
         existing_json = existing_minutes.model_dump_json(indent=2)
         prompt = f"""
-        You are updating an ongoing meeting's Minutes of Meeting with a NEW audio recording segment.
+        You are updating an ongoing meeting's Minutes of Meeting with a NEW continuous live audio slice.
         
         EXISTING MINUTES (JSON):
         {existing_json}
@@ -138,11 +140,11 @@ def process_or_merge_audio(
         {speaker_instruction}
 
         INSTRUCTIONS:
-        1. Transcribe the NEW audio recording accurately with speaker labels. Append this new transcription chronologically to the existing 'transcript' field (separated by a newline). If the new clip is silent, keep the existing transcript unchanged.
+        1. Transcribe the NEW audio slice accurately with speaker labels. Append this new transcription chronologically to the existing 'transcript' field (separated by a newline). If the new slice is silent, keep the existing transcript unchanged.
         2. Update the 'participants' list with any newly identified speakers.
         3. Merge the new discussion into the existing Minutes:
            - Keep or refine the 'meeting_title' and update the 'overview' so it covers the entire meeting so far.
-           - Keep all previous 'key_decisions' and 'discussion_highlights', and add any new ones from this segment (avoid duplicates).
+           - Keep all previous 'key_decisions' and 'discussion_highlights', and add any new ones from this slice (avoid duplicates).
            - Keep all previous 'action_items' and append any new action items (or update status/owner/deadline if an existing item was clarified).
         For any missing metadata fields in action items, use 'TBD'.
         """
@@ -184,34 +186,35 @@ def render_live_app():
     # Initialize session states
     st.session_state.setdefault("live_minutes", None)
     st.session_state.setdefault("live_tokens", 0)
-    st.session_state.setdefault("segment_count", 1)
     st.session_state.setdefault("audio_segments", [])
     st.session_state.setdefault("last_pushed_at", None)
-    st.session_state.setdefault("auto_push_enabled", True)
+    st.session_state.setdefault("processed_chunk_ids", set())
     st.session_state.setdefault("speaker_hints", "")
 
     # Top Control Bar
-    ctrl1, ctrl2, ctrl3 = st.columns([1.4, 1.6, 1])
+    ctrl1, ctrl2, ctrl3 = st.columns([1.4, 1.8, 1])
     with ctrl1:
         interval_sec = st.selectbox(
-            "⏱️ Screen Auto-Push Interval",
+            "⏱️ Auto-Push Interval",
             [15, 30, 60, 120],
             index=1,
             format_func=lambda x: f"Every {x} seconds",
         )
     with ctrl2:
-        st.session_state["auto_push_enabled"] = st.toggle(
-            "Auto-Push Updates to Screen",
-            value=st.session_state["auto_push_enabled"],
-            help="Automatically refreshes and pushes the live minutes dashboard on your selected interval.",
+        capture_mode = st.radio(
+            "Audio Source:",
+            ["🎤 Microphone Only", "🖥️ System / Speaker + Mic"],
+            horizontal=True,
         )
     with ctrl3:
+        st.write("")
         if st.button("🗑️ Start Fresh Meeting", use_container_width=True):
             st.session_state["live_minutes"] = None
             st.session_state["live_tokens"] = 0
-            st.session_state["segment_count"] = 1
             st.session_state["audio_segments"] = []
             st.session_state["last_pushed_at"] = None
+            st.session_state["processed_chunk_ids"] = set()
+            st.session_state["live_audio_bridge"] = ""
             st.rerun()
 
     # Speaker / Participant Name Input Box
@@ -221,89 +224,210 @@ def render_live_app():
         placeholder="e.g., Satish (Lead), Priya (Backend), Rahul (QA)",
     )
 
-    st.divider()
-
-    # Single-Window Native Mic Recorder (Zero popups, full browser permissions)
-    seg_num = st.session_state["segment_count"]
-    existing_m: MeetingMinutes | None = st.session_state.get("live_minutes")
-
-    if existing_m is None:
-        st.info(f"🎤 **Segment #{seg_num}:** Click the microphone icon below to record. As soon as you click **Stop**, minutes will automatically generate and appear below.")
-    else:
-        st.success(f"🎤 **Segment #{seg_num} Ready:** Click the microphone below to record the next part—when you click **Stop**, it will **automatically merge** into your existing minutes.")
-
-    # Native Streamlit audio_input runs on the top-level HTTPS page (never blocked by iframe sandboxes)
-    audio_val = st.audio_input(
-        f"Record Live Audio (Segment #{seg_num})",
-        key=f"native_mic_seg_{seg_num}",
+    # Hidden Streamlit Input Bridge (Receives live base64 audio slices directly from window.parent)
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stTextInput"]:has(input[aria-label="LIVE_AUDIO_BRIDGE_INPUT"]) {
+            position: absolute;
+            left: -9999px;
+            height: 0px;
+            overflow: hidden;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
     )
+    bridge_payload = st.text_input("LIVE_AUDIO_BRIDGE_INPUT", key="live_audio_bridge", label_visibility="collapsed")
 
-    # Zero-click auto-push the moment you stop recording a segment!
-    if audio_val is not None:
-        raw_bytes = audio_val.getvalue()
-        with st.spinner(f"⚡ Auto-pushing Segment #{seg_num} into live minutes..."):
-            try:
-                merged = process_or_merge_audio(
-                    raw_bytes,
-                    mime_type="audio/wav",
-                    existing_minutes=existing_m,
-                    speaker_hints=st.session_state["speaker_hints"],
-                )
-                st.session_state["live_minutes"] = merged
-                st.session_state["audio_segments"].append((raw_bytes, "audio/wav"))
-                # Automatically advance to the next segment so a fresh mic bar is ready immediately
-                st.session_state["segment_count"] += 1
-                st.rerun()
-            except Exception as e:
-                st.error(f"Error processing audio: {e}")
+    # Inject Continuous Non-Stop Recorder Directly Into Top-Level Page (window.parent)
+    capture_speaker_flag = "true" if capture_mode == "🖥️ System / Speaker + Mic" else "false"
+    controller_html = f"""
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 14px; border: 1px solid #3a3a3a; border-radius: 8px; background: #1e1e1e; color: white;">
+        <button id="startBtn" style="padding: 9px 18px; background: #ff4b4b; color: white; border: none; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 14px;">
+            🔴 Start Non-Stop Live Recording
+        </button>
+        <button id="stopBtn" disabled style="padding: 9px 18px; background: #444; color: white; border: none; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 14px; margin-left: 8px;">
+            ⏹️ Stop Recording
+        </button>
+        <span id="timerBadge" style="display:inline-block; margin-left: 12px; padding: 4px 10px; border-radius: 12px; background: #2b2b2b; color: #4da6ff; font-size: 13px; font-weight: bold;">00:00</span>
+        <span id="chunkBadge" style="display:inline-block; margin-left: 8px; padding: 4px 10px; border-radius: 12px; background: #2b2b2b; color: #00d26a; font-size: 13px; font-weight: bold;">Auto-Pushed: 0</span>
+        <div id="statusText" style="margin-top: 10px; font-size: 13px; color: #cccccc;">
+            Click <b>Start</b> once. Your microphone stays continuously active in this tab—no popups, no stopping—and pushes minutes every <b>{interval_sec}s</b>.
+        </div>
+    </div>
 
-    # Optional Audio File Dropzone (for external recordings or system audio files)
-    with st.expander("📁 Or Upload an Audio Recording File (.wav, .mp3, .webm, .m4a)", expanded=False):
-        uploaded_audio = st.file_uploader(
-            "Select audio file to merge into current minutes",
-            type=["wav", "mp3", "webm", "m4a"],
-            key=f"audio_file_seg_{seg_num}",
-        )
-        if uploaded_audio is not None:
-            if st.button("➕ Merge Uploaded Audio File", type="primary"):
-                with st.spinner("Transcribing and merging uploaded audio..."):
-                    try:
-                        mime_map = {"webm": "audio/webm", "wav": "audio/wav", "mp3": "audio/mp3", "m4a": "audio/mp4"}
-                        ext = uploaded_audio.name.split(".")[-1].lower()
-                        mime_type = mime_map.get(ext, "audio/wav")
-                        raw_bytes = uploaded_audio.getvalue()
+    <script>
+    (function() {{
+        const pWin = window.parent;
+        const pDoc = pWin.document;
+        const intervalMs = {interval_sec} * 1000;
+        const captureSpeaker = {capture_speaker_flag};
 
-                        merged = process_or_merge_audio(
-                            raw_bytes,
-                            mime_type=mime_type,
-                            existing_minutes=existing_m,
-                            speaker_hints=st.session_state["speaker_hints"],
-                        )
-                        st.session_state["live_minutes"] = merged
-                        st.session_state["audio_segments"].append((raw_bytes, mime_type))
-                        st.session_state["segment_count"] += 1
-                        st.rerun()
-                    except Exception as e:
-                        st.error(f"Error processing audio file: {e}")
+        // Keep persistent state on window.parent so Streamlit reruns never interrupt recording!
+        if (!pWin.__momRecorder) {{
+            pWin.__momRecorder = {{
+                active: false,
+                stream: null,
+                seconds: 0,
+                pushed: 0,
+                clockTimer: null
+            }};
+        }}
+        const state = pWin.__momRecorder;
+
+        const startBtn = document.getElementById("startBtn");
+        const stopBtn = document.getElementById("stopBtn");
+        const timerBadge = document.getElementById("timerBadge");
+        const chunkBadge = document.getElementById("chunkBadge");
+        const statusText = document.getElementById("statusText");
+
+        function updateUI() {{
+            const m = String(Math.floor(state.seconds / 60)).padStart(2, "0");
+            const s = String(state.seconds % 60).padStart(2, "0");
+            timerBadge.innerText = m + ":" + s;
+            chunkBadge.innerText = "Auto-Pushed: " + state.pushed;
+            if (state.active) {{
+                startBtn.disabled = true;
+                stopBtn.disabled = false;
+                statusText.innerText = "🟢 Recording continuously in background! Auto-pushing every {interval_sec}s without stopping...";
+            }} else {{
+                startBtn.disabled = false;
+                stopBtn.disabled = true;
+            }}
+        }}
+        updateUI();
+
+        // Helper to push base64 audio into Streamlit's hidden text_input on window.parent
+        function pushToStreamlitInput(chunkId, b64Data) {{
+            const inputEl = pDoc.querySelector('input[aria-label="LIVE_AUDIO_BRIDGE_INPUT"]');
+            if (!inputEl) return;
+            const payload = JSON.stringify({{ id: chunkId, b64: b64Data, mime: "audio/webm" }});
+            const nativeSetter = Object.getOwnPropertyDescriptor(pWin.HTMLInputElement.prototype, "value").set;
+            nativeSetter.call(inputEl, payload);
+            inputEl.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            // Trigger Enter key so Streamlit commits the text_input value immediately
+            inputEl.dispatchEvent(new KeyboardEvent("keydown", {{ key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }}));
+        }}
+
+        // Records a clean standalone slice from the continuous stream without stopping the stream itself
+        function captureSliceFromLiveStream(stream, durationMs) {{
+            return new Promise((resolve) => {{
+                const rec = new pWin.MediaRecorder(stream, {{ mimeType: "audio/webm" }});
+                const chunks = [];
+                rec.ondataavailable = (e) => {{ if (e.data.size > 0) chunks.push(e.data); }};
+                rec.onstop = () => {{
+                    const blob = new Blob(chunks, {{ type: "audio/webm" }});
+                    const reader = new FileReader();
+                    reader.onloadend = () => resolve(reader.result);
+                    reader.readAsDataURL(blob);
+                }};
+                rec.start();
+                setTimeout(() => {{
+                    if (rec.state !== "inactive") rec.stop();
+                }}, durationMs);
+            }});
+        }}
+
+        startBtn.onclick = async () => {{
+            try {{
+                let tracks = [];
+                // Call navigator.mediaDevices on pWin (top-level HTTPS window) so Chrome shows native permission prompt
+                if (captureSpeaker) {{
+                    const disp = await pWin.navigator.mediaDevices.getDisplayMedia({{ video: true, audio: true }});
+                    tracks.push(...disp.getAudioTracks());
+                    try {{
+                        const mic = await pWin.navigator.mediaDevices.getUserMedia({{ audio: true }});
+                        tracks.push(...mic.getAudioTracks());
+                    }} catch (e) {{}}
+                }} else {{
+                    const mic = await pWin.navigator.mediaDevices.getUserMedia({{ audio: true }});
+                    tracks.push(...mic.getAudioTracks());
+                }}
+
+                if (tracks.length === 0) {{
+                    statusText.innerText = "Error: No audio track selected. Please allow microphone or check 'Share tab audio'.";
+                    return;
+                }}
+
+                state.stream = new pWin.MediaStream(tracks);
+                state.active = true;
+                updateUI();
+
+                if (state.clockTimer) clearInterval(state.clockTimer);
+                state.clockTimer = setInterval(() => {{
+                    if (!state.active) return;
+                    state.seconds++;
+                    const m = String(Math.floor(state.seconds / 60)).padStart(2, "0");
+                    const s = String(state.seconds % 60).padStart(2, "0");
+                    timerBadge.innerText = m + ":" + s;
+                }}, 1000);
+
+                // Continuous non-stop slicing loop
+                while (state.active) {{
+                    const dataUrl = await captureSliceFromLiveStream(state.stream, intervalMs);
+                    if (dataUrl && dataUrl.includes(",")) {{
+                        state.pushed++;
+                        chunkBadge.innerText = "Auto-Pushed: " + state.pushed;
+                        const b64 = dataUrl.split(",")[1];
+                        pushToStreamlitInput(state.pushed + "_" + Date.now(), b64);
+                    }}
+                }}
+            }} catch (err) {{
+                statusText.innerText = "Permission / Device Error: " + err.message;
+            }}
+        }};
+
+        stopBtn.onclick = () => {{
+            state.active = false;
+            if (state.clockTimer) clearInterval(state.clockTimer);
+            if (state.stream) {{
+                state.stream.getTracks().forEach(t => t.stop());
+                state.stream = null;
+            }}
+            updateUI();
+            statusText.innerText = "⏹️ Recording stopped. All auto-pushed segments are merged below.";
+        }};
+    }})();
+    </script>
+    """
+    components.html(controller_html, height=110)
+
+    # Process any newly auto-pushed audio slice arriving through the bridge
+    if bridge_payload:
+        try:
+            import json
+            data = json.loads(bridge_payload)
+            cid = data.get("id")
+            if cid and cid not in st.session_state["processed_chunk_ids"]:
+                st.session_state["processed_chunk_ids"].add(cid)
+                raw_bytes = base64.b64decode(data["b64"])
+                mime_type = data.get("mime", "audio/webm")
+
+                with st.spinner(f"⚡ Auto-pushing new {interval_sec}s slice into live minutes..."):
+                    merged = process_or_merge_audio(
+                        raw_bytes,
+                        mime_type=mime_type,
+                        existing_minutes=st.session_state["live_minutes"],
+                        speaker_hints=st.session_state["speaker_hints"],
+                    )
+                    st.session_state["live_minutes"] = merged
+                    st.session_state["audio_segments"].append((raw_bytes, mime_type))
+        except Exception as e:
+            st.error(f"Auto-push error: {e}")
 
     # ==========================================================================
-    # AUTO-PUSHING LIVE SCREEN DISPLAY (Refreshes automatically on interval)
+    # LIVE SCREEN DISPLAY (Updates automatically every time a slice pushes)
     # ==========================================================================
-    run_interval = interval_sec if st.session_state["auto_push_enabled"] else None
-
-    @st.fragment(run_every=run_interval)
-    def auto_push_minutes_display():
-        m: MeetingMinutes | None = st.session_state.get("live_minutes")
-        if not m:
-            return
-
+    m: MeetingMinutes | None = st.session_state.get("live_minutes")
+    if m:
         st.divider()
 
         last_push = st.session_state.get("last_pushed_at") or "Just now"
         total_segs = len(st.session_state.get("audio_segments", []))
         st.success(
-            f"✅ **Live Minutes Active** | Segments Merged: **{total_segs}** | "
-            f"Last Pushed: **{last_push}** | Tokens Consumed: **{st.session_state.get('live_tokens', 0):,}**"
+            f"✅ **Live Minutes Auto-Updated** | Slices Merged: **{total_segs}** | "
+            f"Last Auto-Push: **{last_push}** | Tokens Consumed: **{st.session_state.get('live_tokens', 0):,}**"
         )
 
         # Quick Speaker Rename Tool
@@ -340,9 +464,9 @@ def render_live_app():
                 height=360,
                 key=f"transcript_view_{hash(m.transcript)}",
             )
-            with st.expander(f"🔊 Play Recorded Audio Segments ({total_segs})"):
+            with st.expander(f"🔊 Play Recorded Audio Slices ({total_segs})"):
                 for idx, (seg_bytes, seg_mime) in enumerate(st.session_state.get("audio_segments", []), start=1):
-                    st.caption(f"Segment #{idx}")
+                    st.caption(f"Slice #{idx}")
                     st.audio(seg_bytes, format=seg_mime)
 
         with col_disc:
@@ -394,7 +518,6 @@ def render_live_app():
             key=f"action_editor_{hash(m.transcript)}",
         )
 
-        # Rebuild MeetingMinutes with edited rows so session state & Word export stay in sync
         updated_action_objs = [
             ActionItem(
                 date=str(row.get("date") or "TBD"),
@@ -423,8 +546,6 @@ def render_live_app():
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             key=f"dl_merged_{hash(m.transcript)}",
         )
-
-    auto_push_minutes_display()
 
 if __name__ == "__main__":
     render_live_app()
