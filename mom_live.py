@@ -1,4 +1,5 @@
 import io
+import time
 import streamlit as st
 import streamlit.components.v1 as components
 from google import genai
@@ -6,7 +7,7 @@ from google.genai import types
 from pydantic import BaseModel
 from docx import Document
 
-# 1. Define 10-Column Action Item Structure
+# 1. Define 10-Column Action Item & Verbatim Transcript Structure
 class ActionItem(BaseModel):
     date: str
     project: str
@@ -21,6 +22,7 @@ class ActionItem(BaseModel):
 
 class MeetingMinutes(BaseModel):
     meeting_title: str
+    transcript: str
     overview: str
     key_decisions: list[str]
     discussion_highlights: list[str]
@@ -54,27 +56,29 @@ def build_docx(minutes: MeetingMinutes) -> io.BytesIO:
         row[3].text, row[4].text, row[5].text = act.item, act.owners, act.status
         row[6].text, row[7].text, row[8].text, row[9].text = act.version, act.priority, act.target_date, act.remarks
 
+    out_doc.add_heading("5. Full Recorded Transcript", level=1)
+    out_doc.add_paragraph(minutes.transcript)
+
     buf = io.BytesIO()
     out_doc.save(buf)
     buf.seek(0)
     return buf
 
-import time
-
 def process_audio_with_gemini(audio_bytes: bytes, mime_type: str = "audio/wav") -> MeetingMinutes:
     client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
     prompt = """
-    Listen to this meeting recording and generate formal Minutes of Meeting.
-    Extract key decisions, discussion highlights, and all action items.
+    Listen carefully to this meeting audio recording and perform two tasks:
+    1. Transcribe everything spoken in the recording accurately into the 'transcript' field (identify speakers as Speaker 1, Speaker 2, etc., if multiple voices are heard).
+    2. Convert the discussion into formal Minutes of Meeting with a title, overview, key decisions, discussion highlights, and all action items.
     For each action item, populate: Date, Project, Category, Item, Owner(s), Status, Version, Priority, Target Date, and Remarks.
     Use 'TBD' if any field is not mentioned.
     """
 
-    # Try primary model twice, then fall back to gemini-3.5-flash if 503 high demand occurs
+    # Auto-retry with fallback if 503 high demand occurs
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
     last_error = None
 
-    for attempt, model_name in enumerate(models_to_try):
+    for model_name in models_to_try:
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -105,6 +109,8 @@ def render_live_app():
     st.title("🎙️ Live Meeting Recorder & Auto-Minutes")
     st.session_state.setdefault("live_minutes", None)
     st.session_state.setdefault("live_tokens", 0)
+    st.session_state.setdefault("last_audio_bytes", None)
+    st.session_state.setdefault("last_audio_mime", "audio/wav")
 
     mode = st.radio(
         "Choose Audio Capture Mode:",
@@ -116,16 +122,17 @@ def render_live_app():
     )
 
     if mode == "🎤 Native Mic Recorder (Built-in Streamlit)":
-        st.caption("Record directly from your microphone. Click Stop when done to generate/update minutes.")
+        st.caption("Record directly from your microphone. Click Stop when done to see what was recorded and generate minutes.")
         audio_val = st.audio_input("Record Meeting Audio")
 
         if audio_val is not None:
-            if st.button("⚡ Generate / Update Minutes from Recording", type="primary"):
-                with st.spinner("Analyzing audio with Gemini..."):
+            if st.button("⚡ Generate Minutes & Transcript", type="primary"):
+                with st.spinner("Transcribing recording and analyzing discussion..."):
                     try:
-                        st.session_state["live_minutes"] = process_audio_with_gemini(
-                            audio_val.getvalue(), mime_type="audio/wav"
-                        )
+                        raw_bytes = audio_val.getvalue()
+                        st.session_state["last_audio_bytes"] = raw_bytes
+                        st.session_state["last_audio_mime"] = "audio/wav"
+                        st.session_state["live_minutes"] = process_audio_with_gemini(raw_bytes, mime_type="audio/wav")
                     except Exception as e:
                         st.error(f"Error processing audio: {e}")
 
@@ -200,41 +207,69 @@ def render_live_app():
 
         recorded_file = st.file_uploader("Upload Recorded Audio (.webm, .wav, .mp3, .m4a)", type=["webm", "wav", "mp3", "m4a"])
         if recorded_file is not None:
-            if st.button("⚡ Generate Minutes from Audio File", type="primary"):
-                with st.spinner("Analyzing meeting audio with Gemini..."):
+            if st.button("⚡ Generate Minutes & Transcript", type="primary"):
+                with st.spinner("Transcribing recording and analyzing discussion..."):
                     try:
                         mime_map = {"webm": "audio/webm", "wav": "audio/wav", "mp3": "audio/mp3", "m4a": "audio/mp4"}
                         ext = recorded_file.name.split(".")[-1].lower()
-                        st.session_state["live_minutes"] = process_audio_with_gemini(
-                            recorded_file.getvalue(), mime_type=mime_map.get(ext, "audio/webm")
-                        )
+                        mime_type = mime_map.get(ext, "audio/webm")
+                        raw_bytes = recorded_file.getvalue()
+
+                        st.session_state["last_audio_bytes"] = raw_bytes
+                        st.session_state["last_audio_mime"] = mime_type
+                        st.session_state["live_minutes"] = process_audio_with_gemini(raw_bytes, mime_type=mime_type)
                     except Exception as e:
                         st.error(f"Error processing audio: {e}")
 
-    # Display Generated Minutes on Screen
+    # ==========================================================================
+    # DISPLAY ON SCREEN: WHAT WAS RECORDED vs. WHAT WAS DISCUSSED
+    # ==========================================================================
     m: MeetingMinutes | None = st.session_state.get("live_minutes")
     if m:
         st.divider()
-        st.success(f"Minutes Ready! (Tokens Consumed: {st.session_state.get('live_tokens', 0):,})")
-        st.markdown(f"### {m.meeting_title}")
-        st.markdown(f"**Overview:** {m.overview}")
+        st.success(f"Analysis Complete! (Tokens Consumed: {st.session_state.get('live_tokens', 0):,})")
 
-        c1, c2 = st.columns(2)
-        with c1:
+        col_rec, col_disc = st.columns([1, 1.4], gap="large")
+
+        # LEFT COLUMN: What Was Recorded (Audio Player + Word-for-Word Transcript)
+        with col_rec:
+            st.subheader("🎧 What Was Recorded")
+            if st.session_state.get("last_audio_bytes"):
+                st.audio(
+                    st.session_state["last_audio_bytes"],
+                    format=st.session_state.get("last_audio_mime", "audio/wav"),
+                )
+            st.text_area(
+                "Verbatim Recorded Transcript",
+                value=m.transcript,
+                height=380,
+                help="Exact word-for-word transcription of what the AI heard in your recording.",
+            )
+
+        # RIGHT COLUMN: What Was Discussed (Structured Minutes & Action Items)
+        with col_disc:
+            st.subheader("📋 What Was Discussed (Minutes)")
+            st.markdown(f"### {m.meeting_title}")
+            st.markdown(f"**Overview:** {m.overview}")
+
             st.markdown("**Key Decisions Made**")
-            for d in m.key_decisions:
-                st.markdown(f"- {d}")
-        with c2:
+            if m.key_decisions:
+                for d in m.key_decisions:
+                    st.markdown(f"- {d}")
+            else:
+                st.caption("No formal decisions recorded.")
+
             st.markdown("**Discussion Highlights**")
             for h in m.discussion_highlights:
                 st.markdown(f"- {h}")
 
-        st.markdown("**Action Items (10-Column Tracker)**")
+        # FULL-WIDTH BOTTOM: 10-Column Action Items & Word Download
+        st.markdown("### ✅ Action Items (10-Column Tracker)")
         st.dataframe([act.model_dump() for act in m.action_items], use_container_width=True)
 
         docx_buf = build_docx(m)
         st.download_button(
-            label="📥 Download Meeting_Minutes.docx",
+            label="📥 Download Full Minutes & Transcript (.docx)",
             data=docx_buf,
             file_name="Live_Meeting_Minutes.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
