@@ -59,6 +59,8 @@ def build_docx(minutes: MeetingMinutes) -> io.BytesIO:
     buf.seek(0)
     return buf
 
+import time
+
 def process_audio_with_gemini(audio_bytes: bytes, mime_type: str = "audio/wav") -> MeetingMinutes:
     client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
     prompt = """
@@ -67,22 +69,37 @@ def process_audio_with_gemini(audio_bytes: bytes, mime_type: str = "audio/wav") 
     For each action item, populate: Date, Project, Category, Item, Owner(s), Status, Version, Priority, Target Date, and Remarks.
     Use 'TBD' if any field is not mentioned.
     """
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=[
-            prompt,
-            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
-        ],
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": MeetingMinutes,
-        },
-    )
-    if response.usage_metadata:
-        st.session_state["live_tokens"] = st.session_state.get("live_tokens", 0) + (
-            response.usage_metadata.total_token_count or 0
-        )
-    return response.parsed
+
+    # Try primary model twice, then fall back to gemini-3.5-flash if 503 high demand occurs
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
+    last_error = None
+
+    for attempt, model_name in enumerate(models_to_try):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[
+                    prompt,
+                    types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                ],
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": MeetingMinutes,
+                },
+            )
+            if response.usage_metadata:
+                st.session_state["live_tokens"] = st.session_state.get("live_tokens", 0) + (
+                    response.usage_metadata.total_token_count or 0
+                )
+            return response.parsed
+        except Exception as e:
+            last_error = e
+            if "503" in str(e) or "UNAVAILABLE" in str(e):
+                time.sleep(2)
+                continue
+            raise e
+
+    raise last_error
 
 def render_live_app():
     st.title("🎙️ Live Meeting Recorder & Auto-Minutes")
