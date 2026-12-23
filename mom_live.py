@@ -1,18 +1,11 @@
 import io
-import os
 import time
-import base64
 from datetime import datetime
 import streamlit as st
-import streamlit.components.v1 as components
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
 from docx import Document
-
-# Register the local bidirectional auto-chunking component
-_CHUNKER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_chunker")
-live_audio_chunker = components.declare_component("live_audio_chunker", path=_CHUNKER_DIR)
 
 # 1. Define 10-Column Action Item & Verbatim Transcript Structure
 class ActionItem(BaseModel):
@@ -110,7 +103,7 @@ def rename_speaker_in_minutes(minutes: MeetingMinutes, old_label: str, new_name:
 
 def process_or_merge_audio(
     audio_bytes: bytes,
-    mime_type: str = "audio/webm",
+    mime_type: str = "audio/wav",
     existing_minutes: MeetingMinutes | None = None,
     speaker_hints: str = "",
 ) -> MeetingMinutes:
@@ -127,7 +120,7 @@ def process_or_merge_audio(
     if existing_minutes is None:
         prompt = f"""
         Listen carefully to this meeting audio recording and perform two tasks:
-        1. {speaker_instruction} Transcribe everything spoken accurately into the 'transcript' field with speaker labels before each turn (e.g., 'Sagar: ...' or 'Speaker 1: ...'). If the clip is silent or background noise only, write '[Silence]'.
+        1. {speaker_instruction} Transcribe everything spoken accurately into the 'transcript' field with speaker labels before each turn (e.g., 'Satish: ...' or 'Speaker 1: ...'). If the clip is silent, write '[Silence]'.
         2. List all identified participants/speakers in the 'participants' field.
         3. Convert the discussion into formal Minutes of Meeting with a title, overview, key decisions, discussion highlights, and all action items.
         For each action item, populate: Date, Project, Category, Item, Owner(s), Status, Version, Priority, Target Date, and Remarks.
@@ -136,7 +129,7 @@ def process_or_merge_audio(
     else:
         existing_json = existing_minutes.model_dump_json(indent=2)
         prompt = f"""
-        You are updating an ongoing meeting's Minutes of Meeting with a NEW live audio chunk.
+        You are updating an ongoing meeting's Minutes of Meeting with a NEW audio recording segment.
         
         EXISTING MINUTES (JSON):
         {existing_json}
@@ -145,11 +138,11 @@ def process_or_merge_audio(
         {speaker_instruction}
 
         INSTRUCTIONS:
-        1. Transcribe the NEW audio chunk accurately with speaker labels. Append this new transcription chronologically to the existing 'transcript' field (separated by a newline). If the new audio chunk is silent, keep the existing transcript unchanged.
+        1. Transcribe the NEW audio recording accurately with speaker labels. Append this new transcription chronologically to the existing 'transcript' field (separated by a newline). If the new clip is silent, keep the existing transcript unchanged.
         2. Update the 'participants' list with any newly identified speakers.
         3. Merge the new discussion into the existing Minutes:
            - Keep or refine the 'meeting_title' and update the 'overview' so it covers the entire meeting so far.
-           - Keep all previous 'key_decisions' and 'discussion_highlights', and add any new ones from this chunk (avoid duplicates).
+           - Keep all previous 'key_decisions' and 'discussion_highlights', and add any new ones from this segment (avoid duplicates).
            - Keep all previous 'action_items' and append any new action items (or update status/owner/deadline if an existing item was clarified).
         For any missing metadata fields in action items, use 'TBD'.
         """
@@ -191,36 +184,34 @@ def render_live_app():
     # Initialize session states
     st.session_state.setdefault("live_minutes", None)
     st.session_state.setdefault("live_tokens", 0)
+    st.session_state.setdefault("segment_count", 1)
     st.session_state.setdefault("audio_segments", [])
     st.session_state.setdefault("last_pushed_at", None)
-    st.session_state.setdefault("processed_chunk_ids", set())
+    st.session_state.setdefault("auto_push_enabled", True)
     st.session_state.setdefault("speaker_hints", "")
-    st.session_state.setdefault("recorder_session_key", 1)
 
     # Top Control Bar
-    ctrl1, ctrl2, ctrl3 = st.columns([1.4, 1.8, 1])
+    ctrl1, ctrl2, ctrl3 = st.columns([1.4, 1.6, 1])
     with ctrl1:
         interval_sec = st.selectbox(
-            "⏱️ Auto-Push Interval",
+            "⏱️ Screen Auto-Push Interval",
             [15, 30, 60, 120],
             index=1,
             format_func=lambda x: f"Every {x} seconds",
         )
     with ctrl2:
-        capture_mode = st.radio(
-            "Audio Source:",
-            ["🎤 Microphone Only", "🖥️ System / Speaker + Mic"],
-            horizontal=True,
+        st.session_state["auto_push_enabled"] = st.toggle(
+            "Auto-Push Updates to Screen",
+            value=st.session_state["auto_push_enabled"],
+            help="Automatically refreshes and pushes the live minutes dashboard on your selected interval.",
         )
     with ctrl3:
-        st.write("")
         if st.button("🗑️ Start Fresh Meeting", use_container_width=True):
             st.session_state["live_minutes"] = None
             st.session_state["live_tokens"] = 0
+            st.session_state["segment_count"] = 1
             st.session_state["audio_segments"] = []
             st.session_state["last_pushed_at"] = None
-            st.session_state["processed_chunk_ids"] = set()
-            st.session_state["recorder_session_key"] += 1
             st.rerun()
 
     # Speaker / Participant Name Input Box
@@ -230,53 +221,89 @@ def render_live_app():
         placeholder="e.g., Satish (Lead), Priya (Backend), Rahul (QA)",
     )
 
-    # Detect actual https:// origin so popup opens on trusted HTTPS domain instead of about:blank
-    origin_header = st.context.headers.get("Origin", "")
-    if not origin_header:
-        host_header = st.context.headers.get("Host", "")
-        origin_header = f"https://{host_header}" if host_header else ""
+    st.divider()
 
-    # Render Bidirectional Auto-Push Launcher
-    chunk_payload = live_audio_chunker(
-        interval_sec=interval_sec,
-        capture_speaker=(capture_mode == "🖥️ System / Speaker + Mic"),
-        app_origin=origin_header,
-        key=f"auto_chunker_{st.session_state['recorder_session_key']}",
+    # Single-Window Native Mic Recorder (Zero popups, full browser permissions)
+    seg_num = st.session_state["segment_count"]
+    existing_m: MeetingMinutes | None = st.session_state.get("live_minutes")
+
+    if existing_m is None:
+        st.info(f"🎤 **Segment #{seg_num}:** Click the microphone icon below to record. As soon as you click **Stop**, minutes will automatically generate and appear below.")
+    else:
+        st.success(f"🎤 **Segment #{seg_num} Ready:** Click the microphone below to record the next part—when you click **Stop**, it will **automatically merge** into your existing minutes.")
+
+    # Native Streamlit audio_input runs on the top-level HTTPS page (never blocked by iframe sandboxes)
+    audio_val = st.audio_input(
+        f"Record Live Audio (Segment #{seg_num})",
+        key=f"native_mic_seg_{seg_num}",
     )
 
-    # Automatically process & merge whenever a new audio chunk arrives from the HTTPS recorder
-    if isinstance(chunk_payload, dict) and chunk_payload.get("chunk_id"):
-        cid = chunk_payload["chunk_id"]
-        if cid not in st.session_state["processed_chunk_ids"]:
-            st.session_state["processed_chunk_ids"].add(cid)
-            raw_bytes = base64.b64decode(chunk_payload["b64_data"])
-            mime_type = chunk_payload.get("mime_type", "audio/webm")
+    # Zero-click auto-push the moment you stop recording a segment!
+    if audio_val is not None:
+        raw_bytes = audio_val.getvalue()
+        with st.spinner(f"⚡ Auto-pushing Segment #{seg_num} into live minutes..."):
+            try:
+                merged = process_or_merge_audio(
+                    raw_bytes,
+                    mime_type="audio/wav",
+                    existing_minutes=existing_m,
+                    speaker_hints=st.session_state["speaker_hints"],
+                )
+                st.session_state["live_minutes"] = merged
+                st.session_state["audio_segments"].append((raw_bytes, "audio/wav"))
+                # Automatically advance to the next segment so a fresh mic bar is ready immediately
+                st.session_state["segment_count"] += 1
+                st.rerun()
+            except Exception as e:
+                st.error(f"Error processing audio: {e}")
 
-            with st.spinner(f"⏱️ Auto-pushing new {interval_sec}s recording chunk into minutes..."):
-                try:
-                    merged = process_or_merge_audio(
-                        raw_bytes,
-                        mime_type=mime_type,
-                        existing_minutes=st.session_state["live_minutes"],
-                        speaker_hints=st.session_state["speaker_hints"],
-                    )
-                    st.session_state["live_minutes"] = merged
-                    st.session_state["audio_segments"].append((raw_bytes, mime_type))
-                except Exception as e:
-                    st.error(f"Auto-push error: {e}")
+    # Optional Audio File Dropzone (for external recordings or system audio files)
+    with st.expander("📁 Or Upload an Audio Recording File (.wav, .mp3, .webm, .m4a)", expanded=False):
+        uploaded_audio = st.file_uploader(
+            "Select audio file to merge into current minutes",
+            type=["wav", "mp3", "webm", "m4a"],
+            key=f"audio_file_seg_{seg_num}",
+        )
+        if uploaded_audio is not None:
+            if st.button("➕ Merge Uploaded Audio File", type="primary"):
+                with st.spinner("Transcribing and merging uploaded audio..."):
+                    try:
+                        mime_map = {"webm": "audio/webm", "wav": "audio/wav", "mp3": "audio/mp3", "m4a": "audio/mp4"}
+                        ext = uploaded_audio.name.split(".")[-1].lower()
+                        mime_type = mime_map.get(ext, "audio/wav")
+                        raw_bytes = uploaded_audio.getvalue()
+
+                        merged = process_or_merge_audio(
+                            raw_bytes,
+                            mime_type=mime_type,
+                            existing_minutes=existing_m,
+                            speaker_hints=st.session_state["speaker_hints"],
+                        )
+                        st.session_state["live_minutes"] = merged
+                        st.session_state["audio_segments"].append((raw_bytes, mime_type))
+                        st.session_state["segment_count"] += 1
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error processing audio file: {e}")
 
     # ==========================================================================
-    # LIVE SCREEN DISPLAY (Updates automatically every time a chunk pushes)
+    # AUTO-PUSHING LIVE SCREEN DISPLAY (Refreshes automatically on interval)
     # ==========================================================================
-    m: MeetingMinutes | None = st.session_state.get("live_minutes")
-    if m:
+    run_interval = interval_sec if st.session_state["auto_push_enabled"] else None
+
+    @st.fragment(run_every=run_interval)
+    def auto_push_minutes_display():
+        m: MeetingMinutes | None = st.session_state.get("live_minutes")
+        if not m:
+            return
+
         st.divider()
 
         last_push = st.session_state.get("last_pushed_at") or "Just now"
         total_segs = len(st.session_state.get("audio_segments", []))
         st.success(
-            f"✅ **Live Minutes Auto-Updated** | Chunks Merged: **{total_segs}** | "
-            f"Last Auto-Push: **{last_push}** | Tokens Consumed: **{st.session_state.get('live_tokens', 0):,}**"
+            f"✅ **Live Minutes Active** | Segments Merged: **{total_segs}** | "
+            f"Last Pushed: **{last_push}** | Tokens Consumed: **{st.session_state.get('live_tokens', 0):,}**"
         )
 
         # Quick Speaker Rename Tool
@@ -313,9 +340,9 @@ def render_live_app():
                 height=360,
                 key=f"transcript_view_{hash(m.transcript)}",
             )
-            with st.expander(f"🔊 Play Individual Recorded Chunks ({total_segs})"):
+            with st.expander(f"🔊 Play Recorded Audio Segments ({total_segs})"):
                 for idx, (seg_bytes, seg_mime) in enumerate(st.session_state.get("audio_segments", []), start=1):
-                    st.caption(f"Chunk #{idx}")
+                    st.caption(f"Segment #{idx}")
                     st.audio(seg_bytes, format=seg_mime)
 
         with col_disc:
@@ -397,113 +424,7 @@ def render_live_app():
             key=f"dl_merged_{hash(m.transcript)}",
         )
 
-def render_standalone_recorder():
-    """Renders the recorder on the top-level HTTPS domain so Chrome grants full Mic & Speaker permissions."""
-    interval_sec = int(st.query_params.get("interval", 30))
-    mode = st.query_params.get("mode", "mic")
-    capture_speaker = (mode == "speaker")
-    mode_label = "System / Speaker + Mic" if capture_speaker else "Microphone Only"
-
-    st.markdown(f"### 🎙️ Live Recorder — {mode_label} ({interval_sec}s Auto-Push)")
-
-    html_code = f"""
-    <div style="font-family: sans-serif; background: #181818; color: #fff; padding: 16px; border-radius: 10px; border: 1px solid #333;">
-      <button id="start" style="padding: 10px 18px; background: #ff4b4b; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer;">
-        🔴 Start Recording
-      </button>
-      <button id="stop" disabled style="padding: 10px 18px; background: #444; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; margin-left: 8px;">
-        ⏹️ Stop
-      </button>
-      <span id="clk" style="margin-left: 12px; font-weight: bold; color: #4da6ff;">00:00</span>
-      <p id="msg" style="margin-top: 12px; font-size: 13px; color: #ccc;">
-        Click <b>Start Recording</b> and choose <b>Allow</b> when Chrome asks for permissions. Keep this window open during your meeting.
-      </p>
-    </div>
-    <script>
-      const bc = new BroadcastChannel("minutes_live_audio_channel");
-      let stream = null;
-      let active = false;
-      let sec = 0;
-      let timer = null;
-      const intervalMs = {interval_sec} * 1000;
-      const captureSpeaker = {"true" if capture_speaker else "false"};
-
-      function recordSlice(s, ms) {{
-        return new Promise((resolve) => {{
-          const rec = new MediaRecorder(s, {{ mimeType: "audio/webm" }});
-          const parts = [];
-          rec.ondataavailable = (e) => {{ if (e.data.size > 0) parts.push(e.data); }};
-          rec.onstop = () => {{
-            const blob = new Blob(parts, {{ type: "audio/webm" }});
-            const r = new FileReader();
-            r.onloadend = () => resolve(r.result);
-            r.readAsDataURL(blob);
-          }};
-          rec.start();
-          setTimeout(() => {{ if (rec.state !== "inactive") rec.stop(); }}, ms);
-        }});
-      }}
-
-      document.getElementById("start").onclick = async () => {{
-        try {{
-          let tracks = [];
-          if (captureSpeaker) {{
-            const disp = await navigator.mediaDevices.getDisplayMedia({{ video: true, audio: true }});
-            tracks.push(...disp.getAudioTracks());
-            try {{
-              const mic = await navigator.mediaDevices.getUserMedia({{ audio: true }});
-              tracks.push(...mic.getAudioTracks());
-            }} catch (e) {{}}
-          }} else {{
-            const mic = await navigator.mediaDevices.getUserMedia({{ audio: true }});
-            tracks.push(...mic.getAudioTracks());
-          }}
-
-          if (tracks.length === 0) {{
-            document.getElementById("msg").innerText = "Error: Check 'Share tab/system audio' in the screen share prompt.";
-            return;
-          }}
-
-          stream = new MediaStream(tracks);
-          active = true;
-          sec = 0;
-          document.getElementById("start").disabled = true;
-          document.getElementById("stop").disabled = false;
-          document.getElementById("msg").innerText = "🟢 Recording live! Auto-pushing audio every {interval_sec} seconds...";
-
-          timer = setInterval(() => {{
-            sec++;
-            const m = String(Math.floor(sec / 60)).padStart(2, "0");
-            const s = String(sec % 60).padStart(2, "0");
-            document.getElementById("clk").innerText = m + ":" + s;
-          }}, 1000);
-
-          while (active) {{
-            const dataUrl = await recordSlice(stream, intervalMs);
-            if (dataUrl && dataUrl.includes(",")) {{
-              bc.postMessage({{
-                type: "LIVE_AUDIO_CHUNK",
-                b64_data: dataUrl.split(",")[1],
-                mime_type: "audio/webm"
-              }});
-            }}
-          }}
-        }} catch (err) {{
-          document.getElementById("msg").innerText = "Error: " + err.message;
-        }}
-      }};
-
-      document.getElementById("stop").onclick = () => {{
-        active = false;
-        clearInterval(timer);
-        if (stream) stream.getTracks().forEach(t => t.stop());
-        document.getElementById("start").disabled = false;
-        document.getElementById("stop").disabled = true;
-        document.getElementById("msg").innerText = "⏹️ Stopped.";
-      }};
-    </script>
-    """
-    components.html(html_code, height=160)
+    auto_push_minutes_display()
 
 if __name__ == "__main__":
     render_live_app()
