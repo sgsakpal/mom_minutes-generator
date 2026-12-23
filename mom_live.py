@@ -1,8 +1,6 @@
 import io
-import wave
-import threading
 import streamlit as st
-from streamlit_webrtc import webrtc_streamer, WebRtcMode
+import streamlit.components.v1 as components
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
@@ -61,128 +59,169 @@ def build_docx(minutes: MeetingMinutes) -> io.BytesIO:
     buf.seek(0)
     return buf
 
-# 2. Thread-Safe Audio Buffer Setup
-if "audio_buffer" not in st.session_state:
-    st.session_state["audio_buffer"] = bytearray()
-    st.session_state["audio_lock"] = threading.Lock()
-    st.session_state["live_minutes"] = None
-    st.session_state["live_tokens"] = 0
+def process_audio_with_gemini(audio_bytes: bytes, mime_type: str = "audio/wav") -> MeetingMinutes:
+    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+    prompt = """
+    Listen to this meeting recording and generate formal Minutes of Meeting.
+    Extract key decisions, discussion highlights, and all action items.
+    For each action item, populate: Date, Project, Category, Item, Owner(s), Status, Version, Priority, Target Date, and Remarks.
+    Use 'TBD' if any field is not mentioned.
+    """
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=[
+            prompt,
+            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+        ],
+        config={
+            "response_mime_type": "application/json",
+            "response_schema": MeetingMinutes,
+        },
+    )
+    if response.usage_metadata:
+        st.session_state["live_tokens"] = st.session_state.get("live_tokens", 0) + (
+            response.usage_metadata.total_token_count or 0
+        )
+    return response.parsed
 
-def audio_frame_callback(frame):
-    raw_bytes = frame.to_ndarray().tobytes()
-    with st.session_state["audio_lock"]:
-        st.session_state["audio_buffer"].extend(raw_bytes)
-    return frame
-
-def get_wav_bytes() -> bytes:
-    with st.session_state["audio_lock"]:
-        pcm_data = bytes(st.session_state["audio_buffer"])
-    if not pcm_data:
-        return b""
-    wav_io = io.BytesIO()
-    with wave.open(wav_io, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)  # 16-bit PCM
-        wf.setframerate(48000)
-        wf.writeframes(pcm_data)
-    return wav_io.getvalue()
-
-# 3. Render Function (Called by mom_app.py or directly)
 def render_live_app():
     st.title("🎙️ Live Meeting Recorder & Auto-Minutes")
-    st.caption(
-        "Click **START** to record from your microphone (or Virtual Audio Cable for speaker + mic). "
-        "Minutes automatically generate and refresh on screen at your chosen interval."
+    st.session_state.setdefault("live_minutes", None)
+    st.session_state.setdefault("live_tokens", 0)
+
+    mode = st.radio(
+        "Choose Audio Capture Mode:",
+        [
+            "🎤 Native Mic Recorder (Built-in Streamlit)",
+            "🖥️ System / Speaker + Mic Recorder (Chrome/Edge Tab Share)",
+        ],
+        horizontal=True,
     )
 
-    col_ctrl1, col_ctrl2 = st.columns([2, 1])
-    with col_ctrl1:
-        webrtc_ctx = webrtc_streamer(
-            key="live-meeting-audio",
-            mode=WebRtcMode.SENDONLY,
-            audio_frame_callback=audio_frame_callback,
-            media_stream_constraints={"video": False, "audio": True},
-            rtc_configuration={"iceServers": [{"urls": ["stun:google.com"]}]},
+    if mode == "🎤 Native Mic Recorder (Built-in Streamlit)":
+        st.caption("Record directly from your microphone. Click Stop when done to generate/update minutes.")
+        audio_val = st.audio_input("Record Meeting Audio")
+
+        if audio_val is not None:
+            if st.button("⚡ Generate / Update Minutes from Recording", type="primary"):
+                with st.spinner("Analyzing audio with Gemini..."):
+                    try:
+                        st.session_state["live_minutes"] = process_audio_with_gemini(
+                            audio_val.getvalue(), mime_type="audio/wav"
+                        )
+                    except Exception as e:
+                        st.error(f"Error processing audio: {e}")
+
+    else:
+        st.caption(
+            "Click **Start Speaker + Mic Recording**, pick your **Teams/Zoom tab or Entire Screen**, and check **'Also share system/tab audio'**."
         )
-    with col_ctrl2:
-        interval_sec = st.selectbox(
-            "Screen Auto-Update Interval",
-            [30, 60, 120],
-            index=0,
-            format_func=lambda x: f"Every {x} seconds"
+        recorder_html = """
+        <div style="font-family: sans-serif; padding: 12px; border: 1px solid #444; border-radius: 8px; background: #1e1e1e; color: white;">
+            <button id="startBtn" style="padding: 8px 16px; background: #ff4b4b; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold;">
+                🔴 Start Speaker + Mic Recording
+            </button>
+            <button id="stopBtn" disabled style="padding: 8px 16px; background: #555; color: white; border: none; border-radius: 6px; cursor: pointer; margin-left: 8px;">
+                ⏹️ Stop & Prepare Download
+            </button>
+            <p id="status" style="margin-top: 10px; font-size: 14px; color: #ccc;">Status: Ready</p>
+            <a id="downloadLink" style="display:none; color: #4da6ff; font-weight: bold; margin-top: 8px;">📥 Download Recorded Audio (.webm)</a>
+        </div>
+        <script>
+        let mediaRecorder;
+        let audioChunks = [];
+
+        document.getElementById("startBtn").onclick = async () => {
+            try {
+                const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+                const audioTracks = [...displayStream.getAudioTracks()];
+
+                try {
+                    const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    audioTracks.push(...micStream.getAudioTracks());
+                } catch (micErr) {
+                    console.log("No mic found, recording speaker/tab audio only.");
+                }
+
+                if (audioTracks.length === 0) {
+                    document.getElementById("status").innerText = "Error: You must check 'Share tab/system audio' in the popup!";
+                    return;
+                }
+
+                const combinedStream = new MediaStream(audioTracks);
+                mediaRecorder = new MediaRecorder(combinedStream, { mimeType: "audio/webm" });
+                audioChunks = [];
+
+                mediaRecorder.ondataavailable = e => { if (e.data.size > 0) audioChunks.push(e.data); };
+                mediaRecorder.onstop = () => {
+                    const blob = new Blob(audioChunks, { type: "audio/webm" });
+                    const url = URL.createObjectURL(blob);
+                    const dl = document.getElementById("downloadLink");
+                    dl.href = url;
+                    dl.download = "meeting_recording.webm";
+                    dl.style.display = "inline-block";
+                    document.getElementById("status").innerText = "Status: Recording stopped! Download the .webm file below and drop it into the uploader.";
+                };
+
+                mediaRecorder.start(5000);
+                document.getElementById("startBtn").disabled = true;
+                document.getElementById("stopBtn").disabled = false;
+                document.getElementById("status").innerText = "Status: 🎙️ Recording Speaker + Mic Audio...";
+            } catch (err) {
+                document.getElementById("status").innerText = "Error: " + err.message;
+            }
+        };
+
+        document.getElementById("stopBtn").onclick = () => {
+            mediaRecorder.stop();
+            document.getElementById("startBtn").disabled = false;
+            document.getElementById("stopBtn").disabled = true;
+        };
+        </script>
+        """
+        components.html(recorder_html, height=145)
+
+        recorded_file = st.file_uploader("Upload Recorded Audio (.webm, .wav, .mp3, .m4a)", type=["webm", "wav", "mp3", "m4a"])
+        if recorded_file is not None:
+            if st.button("⚡ Generate Minutes from Audio File", type="primary"):
+                with st.spinner("Analyzing meeting audio with Gemini..."):
+                    try:
+                        mime_map = {"webm": "audio/webm", "wav": "audio/wav", "mp3": "audio/mp3", "m4a": "audio/mp4"}
+                        ext = recorded_file.name.split(".")[-1].lower()
+                        st.session_state["live_minutes"] = process_audio_with_gemini(
+                            recorded_file.getvalue(), mime_type=mime_map.get(ext, "audio/webm")
+                        )
+                    except Exception as e:
+                        st.error(f"Error processing audio: {e}")
+
+    # Display Generated Minutes on Screen
+    m: MeetingMinutes | None = st.session_state.get("live_minutes")
+    if m:
+        st.divider()
+        st.success(f"Minutes Ready! (Tokens Consumed: {st.session_state.get('live_tokens', 0):,})")
+        st.markdown(f"### {m.meeting_title}")
+        st.markdown(f"**Overview:** {m.overview}")
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Key Decisions Made**")
+            for d in m.key_decisions:
+                st.markdown(f"- {d}")
+        with c2:
+            st.markdown("**Discussion Highlights**")
+            for h in m.discussion_highlights:
+                st.markdown(f"- {h}")
+
+        st.markdown("**Action Items (10-Column Tracker)**")
+        st.dataframe([act.model_dump() for act in m.action_items], use_container_width=True)
+
+        docx_buf = build_docx(m)
+        st.download_button(
+            label="📥 Download Meeting_Minutes.docx",
+            data=docx_buf,
+            file_name="Live_Meeting_Minutes.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         )
-        if st.button("🗑️ Clear Recording & Reset"):
-            with st.session_state["audio_lock"]:
-                st.session_state["audio_buffer"] = bytearray()
-            st.session_state["live_minutes"] = None
-            st.session_state["live_tokens"] = 0
-            st.rerun()
 
-    # Auto-refreshing fragment on your chosen interval
-    @st.fragment(run_every=interval_sec)
-    def live_minutes_updater():
-        wav_bytes = get_wav_bytes()
-        # Process if recording is active and buffer has > ~5 seconds of audio
-        if webrtc_ctx.state.playing and len(wav_bytes) > 480000:
-            with st.spinner("Updating live minutes from recorded audio..."):
-                try:
-                    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
-                    prompt = """
-                    Listen to this ongoing meeting recording and generate up-to-date formal Minutes of Meeting.
-                    Extract key decisions, discussion highlights, and all action items.
-                    For each action item, populate: Date, Project, Category, Item, Owner(s), Status, Version, Priority, Target Date, and Remarks.
-                    Use 'TBD' if any field is not mentioned.
-                    """
-                    response = client.models.generate_content(
-                        model="gemini-3.5-flash-lite",
-                        contents=[
-                            prompt,
-                            types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                        ],
-                        config={
-                            "response_mime_type": "application/json",
-                            "response_schema": MeetingMinutes,
-                        },
-                    )
-                    st.session_state["live_minutes"] = response.parsed
-                    if response.usage_metadata:
-                        st.session_state["live_tokens"] += (response.usage_metadata.total_token_count or 0)
-                except Exception as e:
-                    st.warning(f"Interval update skipped: {e}")
-
-        # Display latest minutes on screen
-        m: MeetingMinutes | None = st.session_state.get("live_minutes")
-        if m:
-            st.success(f"Live Minutes Updated (Cumulative Session Tokens: {st.session_state['live_tokens']:,})")
-            st.markdown(f"### {m.meeting_title}")
-            st.markdown(f"**Overview:** {m.overview}")
-
-            c1, c2 = st.columns(2)
-            with c1:
-                st.markdown("**Key Decisions Made**")
-                for d in m.key_decisions:
-                    st.markdown(f"- {d}")
-            with c2:
-                st.markdown("**Discussion Highlights**")
-                for h in m.discussion_highlights:
-                    st.markdown(f"- {h}")
-
-            st.markdown("**Action Items (10-Column Tracker)**")
-            st.dataframe([act.model_dump() for act in m.action_items], use_container_width=True)
-
-            docx_buf = build_docx(m)
-            st.download_button(
-                label="📥 Download Current Minutes (.docx)",
-                data=docx_buf,
-                file_name="Live_Meeting_Minutes.docx",
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                key="live_dl_btn"
-            )
-        elif webrtc_ctx.state.playing:
-            st.info(f"🎙️ Recording active... First draft of minutes will appear after {interval_sec} seconds.")
-
-    live_minutes_updater()
-
-# Allow running mom_live.py standalone if needed
 if __name__ == "__main__":
     render_live_app()
