@@ -185,10 +185,154 @@ def process_or_merge_audio(
 
     raise last_error
 
+def render_live_app():
+    st.title("🎙️ Live Meeting Recorder & Auto-Minutes")
+
+    # Initialize session states
+    st.session_state.setdefault("live_minutes", None)
+    st.session_state.setdefault("live_tokens", 0)
+    st.session_state.setdefault("audio_segments", [])
+    st.session_state.setdefault("last_pushed_at", None)
+    st.session_state.setdefault("processed_chunk_ids", set())
+    st.session_state.setdefault("speaker_hints", "")
+    st.session_state.setdefault("recorder_session_key", 1)
+
+    # Top Control Bar
+    ctrl1, ctrl2, ctrl3 = st.columns([1.4, 1.8, 1])
+    with ctrl1:
+        interval_sec = st.selectbox(
+            "⏱️ Auto-Push Interval",
+            [15, 30, 60, 120],
+            index=1,
+            format_func=lambda x: f"Every {x} seconds",
+        )
+    with ctrl2:
+        capture_mode = st.radio(
+            "Audio Source:",
+            ["🎤 Microphone Only", "🖥️ System / Speaker + Mic"],
+            horizontal=True,
+        )
+    with ctrl3:
+        st.write("")
+        if st.button("🗑️ Start Fresh Meeting", use_container_width=True):
+            st.session_state["live_minutes"] = None
+            st.session_state["live_tokens"] = 0
+            st.session_state["audio_segments"] = []
+            st.session_state["last_pushed_at"] = None
+            st.session_state["processed_chunk_ids"] = set()
+            st.session_state["recorder_session_key"] += 1
+            st.rerun()
+
+    # Speaker / Participant Name Input Box
+    st.session_state["speaker_hints"] = st.text_input(
+        "👥 Name Speakers / Participants (Optional — helps AI label voices & action owners accurately)",
+        value=st.session_state["speaker_hints"],
+        placeholder="e.g., Sagar (Lead), Priya (Backend), Rahul (QA)",
+    )
+
+    # Render Bidirectional Auto-Push Recorder
+    chunk_payload = live_audio_chunker(
+        interval_sec=interval_sec,
+        capture_speaker=(capture_mode == "🖥️ System / Speaker + Mic"),
+        key=f"auto_chunker_{st.session_state['recorder_session_key']}",
+    )
+
+    # Automatically process & merge whenever a new audio chunk arrives from JS
+    if isinstance(chunk_payload, dict) and chunk_payload.get("chunk_id"):
+        cid = chunk_payload["chunk_id"]
+        if cid not in st.session_state["processed_chunk_ids"]:
+            st.session_state["processed_chunk_ids"].add(cid)
+            raw_bytes = base64.b64decode(chunk_payload["b64_data"])
+            mime_type = chunk_payload.get("mime_type", "audio/webm")
+
+            with st.spinner(f"⏱️ Auto-pushing new {interval_sec}s recording chunk into minutes..."):
+                try:
+                    merged = process_or_merge_audio(
+                        raw_bytes,
+                        mime_type=mime_type,
+                        existing_minutes=st.session_state["live_minutes"],
+                        speaker_hints=st.session_state["speaker_hints"],
+                    )
+                    st.session_state["live_minutes"] = merged
+                    st.session_state["audio_segments"].append((raw_bytes, mime_type))
+                except Exception as e:
+                    st.error(f"Auto-push error: {e}")
+
+    # ==========================================================================
+    # LIVE SCREEN DISPLAY (Updates automatically every time a chunk pushes)
+    # ==========================================================================
+    m: MeetingMinutes | None = st.session_state.get("live_minutes")
+    if m:
+        st.divider()
+
+        last_push = st.session_state.get("last_pushed_at") or "Just now"
+        total_segs = len(st.session_state.get("audio_segments", []))
+        st.success(
+            f"✅ **Live Minutes Auto-Updated** | Chunks Merged: **{total_segs}** | "
+            f"Last Auto-Push: **{last_push}** | Tokens Consumed: **{st.session_state.get('live_tokens', 0):,}**"
+        )
+
+        # Quick Speaker Rename Tool
+        with st.expander("✏️ Rename Speakers / Add Participant Names (Instant Update)", expanded=False):
+            r1, r2, r3 = st.columns([1.2, 1.2, 0.8])
+            with r1:
+                detected_options = m.participants if m.participants else ["Speaker 1", "Speaker 2"]
+                old_speaker = st.text_input(
+                    "Current Speaker Label in Transcript",
+                    value=detected_options[0] if detected_options else "Speaker 1",
+                    help=f"Detected labels: {', '.join(detected_options)}",
+                )
+            with r2:
+                new_speaker = st.text_input(
+                    "Replace With Actual Name",
+                    placeholder="e.g., Sagar",
+                )
+            with r3:
+                st.write("")
+                st.write("")
+                if st.button("Apply Name", use_container_width=True):
+                    if old_speaker and new_speaker:
+                        st.session_state["live_minutes"] = rename_speaker_in_minutes(m, old_speaker, new_speaker)
+                        st.rerun()
+
+        # Side-by-Side View: What Was Recorded vs. What Was Discussed
+        col_rec, col_disc = st.columns([1, 1.4], gap="large")
+
+        with col_rec:
+            st.subheader("🎧 What Was Recorded")
+            st.text_area(
+                "Live Merged Transcript",
+                value=m.transcript,
+                height=360,
+                key=f"transcript_view_{hash(m.transcript)}",
+            )
+            with st.expander(f"🔊 Play Individual Recorded Chunks ({total_segs})"):
+                for idx, (seg_bytes, seg_mime) in enumerate(st.session_state.get("audio_segments", []), start=1):
+                    st.caption(f"Chunk #{idx}")
+                    st.audio(seg_bytes, format=seg_mime)
+
+        with col_disc:
+            st.subheader("📋 What Was Discussed (Merged Minutes)")
+            st.markdown(f"### {m.meeting_title}")
+            if m.participants:
+                st.caption(f"**Participants / Speakers:** {', '.join(m.participants)}")
+            st.markdown(f"**Overview:** {m.overview}")
+
+            st.markdown("**Key Decisions Made**")
+            if m.key_decisions:
+                for d in m.key_decisions:
+                    st.markdown(f"- {d}")
+            else:
+                st.caption("No formal decisions recorded yet.")
+
+            st.markdown("**Discussion Highlights**")
+            for h in m.discussion_highlights:
+                st.markdown(f"- {h}")
+
         # Full-Width Editable 10-Column Action Items & Download
         st.markdown("### ✅ Action Items (10-Column Tracker — Click any cell to edit, add, or delete rows)")
         raw_actions = [act.model_dump() for act in m.action_items]
-        
+
         edited_actions = st.data_editor(
             raw_actions,
             num_rows="dynamic",
@@ -216,7 +360,7 @@ def process_or_merge_audio(
             key=f"action_editor_{hash(m.transcript)}",
         )
 
-        # Rebuild MeetingMinutes with your edited rows so both session state & Word export stay in sync
+        # Rebuild MeetingMinutes with edited rows so session state & Word export stay in sync
         updated_action_objs = [
             ActionItem(
                 date=str(row.get("date") or "TBD"),
@@ -233,7 +377,6 @@ def process_or_merge_audio(
             for row in edited_actions
         ]
 
-        # Keep session_state updated with manual edits even if a new audio chunk arrives later
         if updated_action_objs != m.action_items:
             m.action_items = updated_action_objs
             st.session_state["live_minutes"] = m
