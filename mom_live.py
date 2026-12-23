@@ -1,5 +1,6 @@
 import io
 import time
+from datetime import datetime
 import streamlit as st
 import streamlit.components.v1 as components
 from google import genai
@@ -64,17 +65,38 @@ def build_docx(minutes: MeetingMinutes) -> io.BytesIO:
     buf.seek(0)
     return buf
 
-def process_audio_with_gemini(audio_bytes: bytes, mime_type: str = "audio/wav") -> MeetingMinutes:
+def process_or_merge_audio(
+    audio_bytes: bytes,
+    mime_type: str = "audio/wav",
+    existing_minutes: MeetingMinutes | None = None,
+) -> MeetingMinutes:
     client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
-    prompt = """
-    Listen carefully to this meeting audio recording and perform two tasks:
-    1. Transcribe everything spoken in the recording accurately into the 'transcript' field (identify speakers as Speaker 1, Speaker 2, etc., if multiple voices are heard).
-    2. Convert the discussion into formal Minutes of Meeting with a title, overview, key decisions, discussion highlights, and all action items.
-    For each action item, populate: Date, Project, Category, Item, Owner(s), Status, Version, Priority, Target Date, and Remarks.
-    Use 'TBD' if any field is not mentioned.
-    """
 
-    # Auto-retry with fallback if 503 high demand occurs
+    if existing_minutes is None:
+        prompt = """
+        Listen carefully to this meeting audio recording and perform two tasks:
+        1. Transcribe everything spoken in the recording accurately into the 'transcript' field (identify speakers as Speaker 1, Speaker 2, etc., if multiple voices are heard).
+        2. Convert the discussion into formal Minutes of Meeting with a title, overview, key decisions, discussion highlights, and all action items.
+        For each action item, populate: Date, Project, Category, Item, Owner(s), Status, Version, Priority, Target Date, and Remarks.
+        Use 'TBD' if any field is not mentioned.
+        """
+    else:
+        existing_json = existing_minutes.model_dump_json(indent=2)
+        prompt = f"""
+        You are updating an ongoing meeting's Minutes of Meeting with a NEW audio recording segment.
+        
+        EXISTING MINUTES (JSON):
+        {existing_json}
+
+        INSTRUCTIONS:
+        1. Transcribe the NEW audio recording accurately. Append this new transcription chronologically to the existing 'transcript' field (separated by a newline and a '[--- Next Segment ---]' marker).
+        2. Merge the new discussion into the existing Minutes:
+           - Keep or refine the 'meeting_title' and update the 'overview' so it covers the entire meeting so far.
+           - Keep all previous 'key_decisions' and 'discussion_highlights', and add any new ones from this segment (avoid duplicates).
+           - Keep all previous 'action_items' and append any new action items (or update status/owner/deadline if an existing item was clarified in the new recording).
+        For any missing metadata fields in action items, use 'TBD'.
+        """
+
     models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "gemini-3.5-flash"]
     last_error = None
 
@@ -95,6 +117,7 @@ def process_audio_with_gemini(audio_bytes: bytes, mime_type: str = "audio/wav") 
                 st.session_state["live_tokens"] = st.session_state.get("live_tokens", 0) + (
                     response.usage_metadata.total_token_count or 0
                 )
+            st.session_state["last_pushed_at"] = datetime.now().strftime("%I:%M:%S %p")
             return response.parsed
         except Exception as e:
             last_error = e
@@ -107,11 +130,42 @@ def process_audio_with_gemini(audio_bytes: bytes, mime_type: str = "audio/wav") 
 
 def render_live_app():
     st.title("🎙️ Live Meeting Recorder & Auto-Minutes")
+
+    # Initialize session states
     st.session_state.setdefault("live_minutes", None)
     st.session_state.setdefault("live_tokens", 0)
-    st.session_state.setdefault("last_audio_bytes", None)
-    st.session_state.setdefault("last_audio_mime", "audio/wav")
+    st.session_state.setdefault("segment_count", 1)
+    st.session_state.setdefault("audio_segments", [])  # Stores list of (bytes, mime_type)
+    st.session_state.setdefault("last_pushed_at", None)
+    st.session_state.setdefault("auto_push_enabled", True)
 
+    # Top Control Bar: Interval Settings & Start Fresh Button
+    ctrl1, ctrl2, ctrl3 = st.columns([1.5, 1.5, 1])
+    with ctrl1:
+        interval_sec = st.selectbox(
+            "⏱️ Screen Auto-Push Interval",
+            [15, 30, 60, 120],
+            index=1,
+            format_func=lambda x: f"Auto-push every {x} seconds",
+        )
+    with ctrl2:
+        st.session_state["auto_push_enabled"] = st.toggle(
+            "Enable Auto-Push to Screen",
+            value=st.session_state["auto_push_enabled"],
+            help="Automatically refreshes and pushes the latest minutes view on screen at your selected interval.",
+        )
+    with ctrl3:
+        if st.button("🗑️ Start New Meeting (Reset)", use_container_width=True):
+            st.session_state["live_minutes"] = None
+            st.session_state["live_tokens"] = 0
+            st.session_state["segment_count"] = 1
+            st.session_state["audio_segments"] = []
+            st.session_state["last_pushed_at"] = None
+            st.rerun()
+
+    st.divider()
+
+    # Capture Mode Selector
     mode = st.radio(
         "Choose Audio Capture Mode:",
         [
@@ -121,134 +175,204 @@ def render_live_app():
         horizontal=True,
     )
 
+    existing_m: MeetingMinutes | None = st.session_state.get("live_minutes")
+    seg_num = st.session_state["segment_count"]
+
     if mode == "🎤 Native Mic Recorder (Built-in Streamlit)":
-        st.caption("Record directly from your microphone. Click Stop when done to see what was recorded and generate minutes.")
-        audio_val = st.audio_input("Record Meeting Audio")
+        if existing_m is None:
+            st.info(f"**Recording Segment #{seg_num}:** Record your meeting audio below, then click **Generate Minutes**.")
+        else:
+            st.success(f"**Ready for Segment #{seg_num}:** Record the next part of your meeting below to **merge** into your existing minutes.")
+
+        # Dynamic key resets the mic widget cleanly whenever you click "Add New Recording"
+        audio_val = st.audio_input(f"Record Audio (Segment #{seg_num})", key=f"mic_recorder_seg_{seg_num}")
 
         if audio_val is not None:
-            if st.button("⚡ Generate Minutes & Transcript", type="primary"):
-                with st.spinner("Transcribing recording and analyzing discussion..."):
+            btn_label = (
+                "⚡ Generate Initial Minutes"
+                if existing_m is None
+                else f"➕ Merge Segment #{seg_num} into Existing Minutes"
+            )
+            if st.button(btn_label, type="primary"):
+                with st.spinner("Transcribing and merging into minutes..."):
                     try:
                         raw_bytes = audio_val.getvalue()
-                        st.session_state["last_audio_bytes"] = raw_bytes
-                        st.session_state["last_audio_mime"] = "audio/wav"
-                        st.session_state["live_minutes"] = process_audio_with_gemini(raw_bytes, mime_type="audio/wav")
+                        merged = process_or_merge_audio(
+                            raw_bytes,
+                            mime_type="audio/wav",
+                            existing_minutes=existing_m,
+                        )
+                        st.session_state["live_minutes"] = merged
+                        st.session_state["audio_segments"].append((raw_bytes, "audio/wav"))
+                        st.rerun()
                     except Exception as e:
                         st.error(f"Error processing audio: {e}")
 
     else:
         st.caption(
-            "Click **Start Speaker + Mic Recording**, pick your **Teams/Zoom tab or Entire Screen**, and check **'Also share system/tab audio'**."
+            f"Click **Start Recording (Segment #{seg_num})**, pick your **Teams/Zoom tab or Entire Screen**, and check **'Also share system/tab audio'**."
         )
-        recorder_html = """
-        <div style="font-family: sans-serif; padding: 12px; border: 1px solid #444; border-radius: 8px; background: #1e1e1e; color: white;">
+        # Browser MediaRecorder with built-in interval chunk reminder timer
+        recorder_html = f"""
+        <div style="font-family: sans-serif; padding: 14px; border: 1px solid #444; border-radius: 8px; background: #1e1e1e; color: white;">
             <button id="startBtn" style="padding: 8px 16px; background: #ff4b4b; color: white; border: none; border-radius: 6px; cursor: pointer; font-weight: bold;">
-                🔴 Start Speaker + Mic Recording
+                🔴 Start Speaker + Mic Recording (Segment #{seg_num})
             </button>
             <button id="stopBtn" disabled style="padding: 8px 16px; background: #555; color: white; border: none; border-radius: 6px; cursor: pointer; margin-left: 8px;">
-                ⏹️ Stop & Prepare Download
+                ⏹️ Stop & Save Segment
             </button>
-            <p id="status" style="margin-top: 10px; font-size: 14px; color: #ccc;">Status: Ready</p>
-            <a id="downloadLink" style="display:none; color: #4da6ff; font-weight: bold; margin-top: 8px;">📥 Download Recorded Audio (.webm)</a>
+            <span id="timer" style="margin-left: 14px; font-weight: bold; color: #4da6ff;">00:00</span>
+            <p id="status" style="margin-top: 10px; font-size: 14px; color: #ccc;">Status: Ready (Auto-push interval set to {interval_sec}s)</p>
+            <a id="downloadLink" style="display:none; color: #4da6ff; font-weight: bold; margin-top: 8px;">📥 Download Recorded Segment (.webm)</a>
         </div>
         <script>
         let mediaRecorder;
         let audioChunks = [];
+        let timerInterval;
+        let secondsElapsed = 0;
+        const pushInterval = {interval_sec};
 
-        document.getElementById("startBtn").onclick = async () => {
-            try {
-                const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        function formatTime(sec) {{
+            const m = String(Math.floor(sec / 60)).padStart(2, '0');
+            const s = String(sec % 60).padStart(2, '0');
+            return m + ":" + s;
+        }}
+
+        document.getElementById("startBtn").onclick = async () => {{
+            try {{
+                const displayStream = await navigator.mediaDevices.getDisplayMedia({{ video: true, audio: true }});
                 const audioTracks = [...displayStream.getAudioTracks()];
 
-                try {
-                    const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                try {{
+                    const micStream = await navigator.mediaDevices.getUserMedia({{ audio: true }});
                     audioTracks.push(...micStream.getAudioTracks());
-                } catch (micErr) {
+                }} catch (micErr) {{
                     console.log("No mic found, recording speaker/tab audio only.");
-                }
+                }}
 
-                if (audioTracks.length === 0) {
+                if (audioTracks.length === 0) {{
                     document.getElementById("status").innerText = "Error: You must check 'Share tab/system audio' in the popup!";
                     return;
-                }
+                }}
 
                 const combinedStream = new MediaStream(audioTracks);
-                mediaRecorder = new MediaRecorder(combinedStream, { mimeType: "audio/webm" });
+                mediaRecorder = new MediaRecorder(combinedStream, {{ mimeType: "audio/webm" }});
                 audioChunks = [];
+                secondsElapsed = 0;
 
-                mediaRecorder.ondataavailable = e => { if (e.data.size > 0) audioChunks.push(e.data); };
-                mediaRecorder.onstop = () => {
-                    const blob = new Blob(audioChunks, { type: "audio/webm" });
+                mediaRecorder.ondataavailable = e => {{ if (e.data.size > 0) audioChunks.push(e.data); }};
+                mediaRecorder.onstop = () => {{
+                    clearInterval(timerInterval);
+                    const blob = new Blob(audioChunks, {{ type: "audio/webm" }});
                     const url = URL.createObjectURL(blob);
                     const dl = document.getElementById("downloadLink");
                     dl.href = url;
-                    dl.download = "meeting_recording.webm";
+                    dl.download = "meeting_segment_{seg_num}.webm";
                     dl.style.display = "inline-block";
-                    document.getElementById("status").innerText = "Status: Recording stopped! Download the .webm file below and drop it into the uploader.";
-                };
+                    document.getElementById("status").innerText = "Status: Segment #{seg_num} saved! Download and upload below to merge into minutes.";
+                }};
 
                 mediaRecorder.start(5000);
                 document.getElementById("startBtn").disabled = true;
                 document.getElementById("stopBtn").disabled = false;
                 document.getElementById("status").innerText = "Status: 🎙️ Recording Speaker + Mic Audio...";
-            } catch (err) {
-                document.getElementById("status").innerText = "Error: " + err.message;
-            }
-        };
 
-        document.getElementById("stopBtn").onclick = () => {
+                timerInterval = setInterval(() => {{
+                    secondsElapsed++;
+                    document.getElementById("timer").innerText = formatTime(secondsElapsed);
+                    if (secondsElapsed % pushInterval === 0) {{
+                        document.getElementById("status").innerText = "⏱️ " + secondsElapsed + "s reached! Click 'Stop & Save Segment' anytime to push & merge minutes to screen.";
+                    }}
+                }}, 1000);
+            }} catch (err) {{
+                document.getElementById("status").innerText = "Error: " + err.message;
+            }}
+        }};
+
+        document.getElementById("stopBtn").onclick = () => {{
             mediaRecorder.stop();
             document.getElementById("startBtn").disabled = false;
             document.getElementById("stopBtn").disabled = true;
-        };
+        }};
         </script>
         """
-        components.html(recorder_html, height=145)
+        components.html(recorder_html, height=155)
 
-        recorded_file = st.file_uploader("Upload Recorded Audio (.webm, .wav, .mp3, .m4a)", type=["webm", "wav", "mp3", "m4a"])
+        recorded_file = st.file_uploader(
+            f"Upload Recorded Segment #{seg_num} (.webm, .wav, .mp3, .m4a)",
+            type=["webm", "wav", "mp3", "m4a"],
+            key=f"file_uploader_seg_{seg_num}",
+        )
         if recorded_file is not None:
-            if st.button("⚡ Generate Minutes & Transcript", type="primary"):
-                with st.spinner("Transcribing recording and analyzing discussion..."):
+            btn_label = (
+                "⚡ Generate Initial Minutes"
+                if existing_m is None
+                else f"➕ Merge Segment #{seg_num} into Existing Minutes"
+            )
+            if st.button(btn_label, type="primary"):
+                with st.spinner("Transcribing and merging into minutes..."):
                     try:
                         mime_map = {"webm": "audio/webm", "wav": "audio/wav", "mp3": "audio/mp3", "m4a": "audio/mp4"}
                         ext = recorded_file.name.split(".")[-1].lower()
                         mime_type = mime_map.get(ext, "audio/webm")
                         raw_bytes = recorded_file.getvalue()
 
-                        st.session_state["last_audio_bytes"] = raw_bytes
-                        st.session_state["last_audio_mime"] = mime_type
-                        st.session_state["live_minutes"] = process_audio_with_gemini(raw_bytes, mime_type=mime_type)
+                        merged = process_or_merge_audio(
+                            raw_bytes,
+                            mime_type=mime_type,
+                            existing_minutes=existing_m,
+                        )
+                        st.session_state["live_minutes"] = merged
+                        st.session_state["audio_segments"].append((raw_bytes, mime_type))
+                        st.rerun()
                     except Exception as e:
                         st.error(f"Error processing audio: {e}")
 
     # ==========================================================================
-    # DISPLAY ON SCREEN: WHAT WAS RECORDED vs. WHAT WAS DISCUSSED
+    # AUTO-PUSHING LIVE SCREEN DISPLAY (Refreshes on your chosen interval)
     # ==========================================================================
-    m: MeetingMinutes | None = st.session_state.get("live_minutes")
-    if m:
-        st.divider()
-        st.success(f"Analysis Complete! (Tokens Consumed: {st.session_state.get('live_tokens', 0):,})")
+    run_interval = interval_sec if st.session_state["auto_push_enabled"] else None
 
+    @st.fragment(run_every=run_interval)
+    def auto_push_minutes_display():
+        m: MeetingMinutes | None = st.session_state.get("live_minutes")
+        if not m:
+            return
+
+        st.divider()
+
+        # Action Bar: Add New Recording Button + Status Banner
+        bar1, bar2 = st.columns([2.2, 1])
+        with bar1:
+            last_push = st.session_state.get("last_pushed_at") or "Just now"
+            total_segs = len(st.session_state.get("audio_segments", []))
+            st.success(
+                f"✅ **Live Minutes Active** | Segments Merged: **{total_segs}** | "
+                f"Last Updated: **{last_push}** | Tokens: **{st.session_state.get('live_tokens', 0):,}**"
+            )
+        with bar2:
+            if st.button("➕ Add New Recording & Merge", type="primary", use_container_width=True):
+                st.session_state["segment_count"] += 1
+                st.rerun()
+
+        # Side-by-Side View: What Was Recorded vs. What Was Discussed
         col_rec, col_disc = st.columns([1, 1.4], gap="large")
 
-        # LEFT COLUMN: What Was Recorded (Audio Player + Word-for-Word Transcript)
         with col_rec:
             st.subheader("🎧 What Was Recorded")
-            if st.session_state.get("last_audio_bytes"):
-                st.audio(
-                    st.session_state["last_audio_bytes"],
-                    format=st.session_state.get("last_audio_mime", "audio/wav"),
-                )
+            for idx, (seg_bytes, seg_mime) in enumerate(st.session_state.get("audio_segments", []), start=1):
+                st.caption(f"Audio Segment #{idx}")
+                st.audio(seg_bytes, format=seg_mime)
+
             st.text_area(
-                "Verbatim Recorded Transcript",
+                "Merged Verbatim Transcript",
                 value=m.transcript,
                 height=380,
-                help="Exact word-for-word transcription of what the AI heard in your recording.",
+                key=f"transcript_view_{len(m.transcript)}",
             )
 
-        # RIGHT COLUMN: What Was Discussed (Structured Minutes & Action Items)
         with col_disc:
-            st.subheader("📋 What Was Discussed (Minutes)")
+            st.subheader("📋 What Was Discussed (Merged Minutes)")
             st.markdown(f"### {m.meeting_title}")
             st.markdown(f"**Overview:** {m.overview}")
 
@@ -257,23 +381,26 @@ def render_live_app():
                 for d in m.key_decisions:
                     st.markdown(f"- {d}")
             else:
-                st.caption("No formal decisions recorded.")
+                st.caption("No formal decisions recorded yet.")
 
             st.markdown("**Discussion Highlights**")
             for h in m.discussion_highlights:
                 st.markdown(f"- {h}")
 
-        # FULL-WIDTH BOTTOM: 10-Column Action Items & Word Download
+        # Full-Width 10-Column Action Items & Download
         st.markdown("### ✅ Action Items (10-Column Tracker)")
         st.dataframe([act.model_dump() for act in m.action_items], use_container_width=True)
 
         docx_buf = build_docx(m)
         st.download_button(
-            label="📥 Download Full Minutes & Transcript (.docx)",
+            label="📥 Download Merged Minutes & Transcript (.docx)",
             data=docx_buf,
-            file_name="Live_Meeting_Minutes.docx",
+            file_name="Merged_Meeting_Minutes.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            key=f"dl_merged_{len(st.session_state.get('audio_segments', []))}",
         )
+
+    auto_push_minutes_display()
 
 if __name__ == "__main__":
     render_live_app()
