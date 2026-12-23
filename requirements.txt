@@ -2,6 +2,5 @@ streamlit
 streamlit-webrtc
 av
 google-genai
-anthropic
 pydantic
 python-docx
