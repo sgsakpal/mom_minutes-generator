@@ -20,10 +20,7 @@
       cursor: pointer;
       font-size: 14px;
     }
-    #startBtn { background: #ff4b4b; color: white; }
-    #startBtn:disabled { background: #666; cursor: not-allowed; }
-    #stopBtn { background: #444; color: white; margin-left: 8px; }
-    #stopBtn:disabled { background: #2a2a2a; color: #666; cursor: not-allowed; }
+    #launchBtn { background: #ff4b4b; color: white; }
     .badge {
       display: inline-block;
       margin-left: 12px;
@@ -39,124 +36,162 @@
 </head>
 <body>
   <div>
-    <button id="startBtn">🔴 Start Live Auto-Push Recording</button>
-    <button id="stopBtn" disabled>⏹️ Stop Recording</button>
-    <span class="badge" id="timer">00:00</span>
+    <button id="launchBtn">🎙️ Open Live Recorder Window (Auto-Push)</button>
     <span class="badge" id="chunkCount">Chunks Pushed: 0</span>
   </div>
-  <div id="status">Ready. Click Start once—audio will automatically push to minutes at every interval.</div>
+  <div id="status">Click the button above to open the permission-enabled recorder bar. Keep it open while your meeting runs.</div>
 
   <script>
-    // Minimal Streamlit Component Protocol (zero external CDN dependencies)
     function sendToStreamlit(type, data) {
       window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, data), "*");
     }
 
-    let intervalMs = 30000;
+    let intervalSec = 30;
     let captureSpeaker = false;
-    let activeStream = null;
-    let chunkLoop = null;
-    let clockLoop = null;
-    let isRecording = false;
-    let seconds = 0;
     let pushedCount = 0;
 
     window.addEventListener("message", (event) => {
       if (event.data && event.data.type === "streamlit:render") {
         const args = event.data.args || {};
-        intervalMs = (args.interval_sec || 30) * 1000;
+        intervalSec = args.interval_sec || 30;
         captureSpeaker = Boolean(args.capture_speaker);
-        sendToStreamlit("streamlit:setFrameHeight", { height: 105 });
+        sendToStreamlit("streamlit:setFrameHeight", { height: 95 });
+      }
+      // Receive audio chunks pushed from the top-level recorder popup window
+      if (event.data && event.data.type === "LIVE_AUDIO_CHUNK") {
+        pushedCount++;
+        document.getElementById("chunkCount").innerText = "Chunks Pushed: " + pushedCount;
+        document.getElementById("status").innerText = "✅ Auto-pushed chunk #" + pushedCount + " to AI! Recording continues...";
+        sendToStreamlit("streamlit:setComponentValue", {
+          value: {
+            chunk_id: pushedCount + "_" + Date.now(),
+            b64_data: event.data.b64_data,
+            mime_type: event.data.mime_type
+          }
+        });
       }
     });
 
     sendToStreamlit("streamlit:componentReady", { apiVersion: 1 });
-    sendToStreamlit("streamlit:setFrameHeight", { height: 105 });
+    sendToStreamlit("streamlit:setFrameHeight", { height: 95 });
 
-    function recordSingleSlice(stream, durationMs) {
-      return new Promise((resolve) => {
-        const recorder = new MediaRecorder(stream, { mimeType: "audio/webm" });
-        const chunks = [];
-        recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
-        recorder.onstop = () => {
-          const blob = new Blob(chunks, { type: "audio/webm" });
-          const reader = new FileReader();
-          reader.onloadend = () => resolve(reader.result); // data:audio/webm;base64,...
-          reader.readAsDataURL(blob);
-        };
-        recorder.start();
-        setTimeout(() => {
-          if (recorder.state !== "inactive") recorder.stop();
-        }, durationMs);
-      });
-    }
+    document.getElementById("launchBtn").onclick = () => {
+      const popup = window.open("", "LiveMeetingRecorder", "width=480,height=230");
+      if (!popup) {
+        document.getElementById("status").innerText = "Error: Popup blocked by browser! Please allow popups for this site and click again.";
+        return;
+      }
 
-    document.getElementById("startBtn").onclick = async () => {
-      try {
-        let tracks = [];
-        if (captureSpeaker) {
-          const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-          tracks.push(...displayStream.getAudioTracks());
-          try {
-            const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            tracks.push(...micStream.getAudioTracks());
-          } catch (e) {}
-        } else {
-          const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          tracks.push(...micStream.getAudioTracks());
-        }
+      const modeTitle = captureSpeaker ? "System / Speaker + Mic" : "Microphone Only";
+      popup.document.write(`
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <title>Live Meeting Recorder (${modeTitle})</title>
+          <style>
+            body { font-family: sans-serif; background: #141414; color: #fff; padding: 18px; margin: 0; }
+            button { padding: 10px 16px; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 14px; }
+            #start { background: #ff4b4b; color: white; }
+            #start:disabled { background: #555; }
+            #stop { background: #444; color: white; margin-left: 8px; }
+            #stop:disabled { background: #222; color: #666; }
+            .pill { background: #262626; color: #4da6ff; padding: 4px 10px; border-radius: 10px; margin-left: 10px; font-weight: bold; }
+            #msg { margin-top: 14px; font-size: 13px; color: #ccc; line-height: 1.4; }
+          </style>
+        </head>
+        <body>
+          <h3 style="margin-top:0;">🎙️ ${modeTitle} (${intervalSec}s Auto-Push)</h3>
+          <button id="start">🔴 Start Recording</button>
+          <button id="stop" disabled>⏹️ Stop</button>
+          <span class="pill" id="clk">00:00</span>
+          <div id="msg">Click <b>Start Recording</b> and click <b>Allow</b> when your browser asks for permission.</div>
+          <script>
+            let stream = null;
+            let active = false;
+            let sec = 0;
+            let timer = null;
+            const intervalMs = ${intervalSec} * 1000;
+            const captureSpeaker = ${captureSpeaker};
 
-        if (tracks.length === 0) {
-          document.getElementById("status").innerText = "Error: No audio track found. Check mic permissions or 'Share tab audio'.";
-          return;
-        }
+            function recordSlice(s, ms) {
+              return new Promise((resolve) => {
+                const rec = new MediaRecorder(s, { mimeType: "audio/webm" });
+                const parts = [];
+                rec.ondataavailable = (e) => { if (e.data.size > 0) parts.push(e.data); };
+                rec.onstop = () => {
+                  const blob = new Blob(parts, { type: "audio/webm" });
+                  const r = new FileReader();
+                  r.onloadend = () => resolve(r.result);
+                  r.readAsDataURL(blob);
+                };
+                rec.start();
+                setTimeout(() => { if (rec.state !== "inactive") rec.stop(); }, ms);
+              });
+            }
 
-        activeStream = new MediaStream(tracks);
-        isRecording = true;
-        seconds = 0;
-        pushedCount = 0;
+            document.getElementById("start").onclick = async () => {
+              try {
+                let tracks = [];
+                if (captureSpeaker) {
+                  const disp = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+                  tracks.push(...disp.getAudioTracks());
+                  try {
+                    const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+                    tracks.push(...mic.getAudioTracks());
+                  } catch (e) {}
+                } else {
+                  const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+                  tracks.push(...mic.getAudioTracks());
+                }
 
-        document.getElementById("startBtn").disabled = true;
-        document.getElementById("stopBtn").disabled = false;
-        document.getElementById("status").innerText = "🎙️ Recording live! Auto-pushing audio every " + (intervalMs / 1000) + " seconds...";
+                if (tracks.length === 0) {
+                  document.getElementById("msg").innerText = "Error: Please check 'Share tab/system audio' in the screen share prompt.";
+                  return;
+                }
 
-        clockLoop = setInterval(() => {
-          seconds++;
-          const m = String(Math.floor(seconds / 60)).padStart(2, "0");
-          const s = String(seconds % 60).padStart(2, "0");
-          document.getElementById("timer").innerText = m + ":" + s;
-        }, 1000);
+                stream = new MediaStream(tracks);
+                active = true;
+                sec = 0;
+                document.getElementById("start").disabled = true;
+                document.getElementById("stop").disabled = false;
+                document.getElementById("msg").innerText = "🟢 Recording live! Sending audio to your Minutes App every ${intervalSec} seconds...";
 
-        // Continuously record standalone playable .webm slices and push to Python automatically
-        while (isRecording) {
-          const dataUrl = await recordSingleSlice(activeStream, intervalMs);
-          if (dataUrl && dataUrl.includes(",")) {
-            pushedCount++;
-            document.getElementById("chunkCount").innerText = "Chunks Pushed: " + pushedCount;
-            document.getElementById("status").innerText = "✅ Pushed chunk #" + pushedCount + " to AI! Continuing live recording...";
-            sendToStreamlit("streamlit:setComponentValue", {
-              value: {
-                chunk_id: pushedCount + "_" + Date.now(),
-                b64_data: dataUrl.split(",")[1],
-                mime_type: "audio/webm"
+                timer = setInterval(() => {
+                  sec++;
+                  const m = String(Math.floor(sec / 60)).padStart(2, "0");
+                  const s = String(sec % 60).padStart(2, "0");
+                  document.getElementById("clk").innerText = m + ":" + s;
+                }, 1000);
+
+                while (active) {
+                  const dataUrl = await recordSlice(stream, intervalMs);
+                  if (dataUrl && dataUrl.includes(",") && window.opener) {
+                    window.opener.postMessage({
+                      type: "LIVE_AUDIO_CHUNK",
+                      b64_data: dataUrl.split(",")[1],
+                      mime_type: "audio/webm"
+                    }, "*");
+                  }
+                }
+              } catch (err) {
+                document.getElementById("msg").innerText = "Permission/Device Error: " + err.message;
               }
-            });
-          }
-        }
-      } catch (err) {
-        document.getElementById("status").innerText = "Error: " + err.message;
-      }
-    };
+            };
 
-    document.getElementById("stopBtn").onclick = () => {
-      isRecording = false;
-      clearInterval(clockLoop);
-      if (activeStream) {
-        activeStream.getTracks().forEach((t) => t.stop());
-      }
-      document.getElementById("startBtn").disabled = false;
-      document.getElementById("stopBtn").disabled = true;
-      document.getElementById("status").innerText = "⏹️ Recording stopped. All pushed chunks are merged below.";
+            document.getElementById("stop").onclick = () => {
+              active = false;
+              clearInterval(timer);
+              if (stream) stream.getTracks().forEach(t => t.stop());
+              document.getElementById("start").disabled = false;
+              document.getElementById("stop").disabled = true;
+              document.getElementById("msg").innerText = "⏹️ Stopped. You can close this window or click Start again to continue merging.";
+            };
+          <\/script>
+        </body>
+        </html>
+      `);
+      popup.document.close();
+      document.getElementById("status").innerText = "Recorder window opened! Click 'Start Recording' inside the popup.";
     };
   </script>
 </body>
