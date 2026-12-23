@@ -1,7 +1,7 @@
 import io
 import os
 import streamlit as st
-from anthropic import Anthropic
+from google import genai
 from pydantic import BaseModel
 from docx import Document
 
@@ -40,9 +40,9 @@ def render_transcript_app():
             transcript_text = uploaded_file.read().decode("utf-8")
 
         if st.button("Generate Minutes", type="primary"):
-            with st.spinner("Analyzing transcript with Claude..."):
+            with st.spinner("Analyzing transcript with Gemini..."):
                 try:
-                    client = Anthropic(api_key=st.secrets["ANTHROPIC_API_KEY"])
+                    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
                     
                     prompt = f"""
                     You are an executive assistant. Convert the following meeting transcript into formal Minutes of Meeting.
@@ -54,13 +54,15 @@ def render_transcript_app():
                     {transcript_text}
                     """
 
-                    response = client.messages.parse(
-                        model="claude-haiku-4-5",
-                        max_tokens=4096,
-                        messages=[{"role": "user", "content": prompt}],
-                        output_format=MeetingMinutes,
+                    response = client.models.generate_content(
+                        model="gemini-3.5-flash-lite",
+                        contents=prompt,
+                        config={
+                            "response_mime_type": "application/json",
+                            "response_schema": MeetingMinutes,
+                        },
                     )
-                    minutes: MeetingMinutes = response.parsed_output
+                    minutes: MeetingMinutes = response.parsed
 
                     out_doc = Document()
                     out_doc.add_heading(minutes.meeting_title, level=0)
@@ -103,16 +105,16 @@ def render_transcript_app():
 
                     st.success("Minutes generated successfully!")
 
-                    in_tokens = response.usage.input_tokens
-                    out_tokens = response.usage.output_tokens
-                    total_tokens = in_tokens + out_tokens
-                    est_usd = (in_tokens / 1_000_000 * 1.00) + (out_tokens / 1_000_000 * 5.00)
+                    usage = response.usage_metadata
+                    if usage:
+                        in_tokens = usage.prompt_token_count or 0
+                        out_tokens = usage.candidates_token_count or 0
+                        total_tokens = usage.total_token_count or 0
 
-                    c1, c2, c3, c4 = st.columns(4)
-                    c1.metric("Input Tokens", f"{in_tokens:,}")
-                    c2.metric("Output Tokens", f"{out_tokens:,}")
-                    c3.metric("Total Consumed", f"{total_tokens:,}")
-                    c4.metric("Est. Cost (USD)", f"${est_usd:.4f}")
+                        c1, c2, c3 = st.columns(3)
+                        c1.metric("Input Tokens", f"{in_tokens:,}")
+                        c2.metric("Output Tokens", f"{out_tokens:,}")
+                        c3.metric("Total Consumed", f"{total_tokens:,}")
 
                     st.download_button(
                         label="📥 Download Generated_Meeting_Minutes.docx",
