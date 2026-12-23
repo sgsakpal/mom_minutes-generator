@@ -227,17 +227,24 @@ def render_live_app():
     st.session_state["speaker_hints"] = st.text_input(
         "👥 Name Speakers / Participants (Optional — helps AI label voices & action owners accurately)",
         value=st.session_state["speaker_hints"],
-        placeholder="e.g., Sagar (Lead), Priya (Backend), Rahul (QA)",
+        placeholder="e.g., Satish (Lead), Priya (Backend), Rahul (QA)",
     )
 
-    # Render Bidirectional Auto-Push Recorder
+    # Detect actual https:// origin so popup opens on trusted HTTPS domain instead of about:blank
+    origin_header = st.context.headers.get("Origin", "")
+    if not origin_header:
+        host_header = st.context.headers.get("Host", "")
+        origin_header = f"https://{host_header}" if host_header else ""
+
+    # Render Bidirectional Auto-Push Launcher
     chunk_payload = live_audio_chunker(
         interval_sec=interval_sec,
         capture_speaker=(capture_mode == "🖥️ System / Speaker + Mic"),
+        app_origin=origin_header,
         key=f"auto_chunker_{st.session_state['recorder_session_key']}",
     )
 
-    # Automatically process & merge whenever a new audio chunk arrives from JS
+    # Automatically process & merge whenever a new audio chunk arrives from the HTTPS recorder
     if isinstance(chunk_payload, dict) and chunk_payload.get("chunk_id"):
         cid = chunk_payload["chunk_id"]
         if cid not in st.session_state["processed_chunk_ids"]:
@@ -285,7 +292,7 @@ def render_live_app():
             with r2:
                 new_speaker = st.text_input(
                     "Replace With Actual Name",
-                    placeholder="e.g., Sagar",
+                    placeholder="e.g., Satish",
                 )
             with r3:
                 st.write("")
@@ -389,6 +396,114 @@ def render_live_app():
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             key=f"dl_merged_{hash(m.transcript)}",
         )
+
+def render_standalone_recorder():
+    """Renders the recorder on the top-level HTTPS domain so Chrome grants full Mic & Speaker permissions."""
+    interval_sec = int(st.query_params.get("interval", 30))
+    mode = st.query_params.get("mode", "mic")
+    capture_speaker = (mode == "speaker")
+    mode_label = "System / Speaker + Mic" if capture_speaker else "Microphone Only"
+
+    st.markdown(f"### 🎙️ Live Recorder — {mode_label} ({interval_sec}s Auto-Push)")
+
+    html_code = f"""
+    <div style="font-family: sans-serif; background: #181818; color: #fff; padding: 16px; border-radius: 10px; border: 1px solid #333;">
+      <button id="start" style="padding: 10px 18px; background: #ff4b4b; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer;">
+        🔴 Start Recording
+      </button>
+      <button id="stop" disabled style="padding: 10px 18px; background: #444; color: white; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; margin-left: 8px;">
+        ⏹️ Stop
+      </button>
+      <span id="clk" style="margin-left: 12px; font-weight: bold; color: #4da6ff;">00:00</span>
+      <p id="msg" style="margin-top: 12px; font-size: 13px; color: #ccc;">
+        Click <b>Start Recording</b> and choose <b>Allow</b> when Chrome asks for permissions. Keep this window open during your meeting.
+      </p>
+    </div>
+    <script>
+      const bc = new BroadcastChannel("minutes_live_audio_channel");
+      let stream = null;
+      let active = false;
+      let sec = 0;
+      let timer = null;
+      const intervalMs = {interval_sec} * 1000;
+      const captureSpeaker = {"true" if capture_speaker else "false"};
+
+      function recordSlice(s, ms) {{
+        return new Promise((resolve) => {{
+          const rec = new MediaRecorder(s, {{ mimeType: "audio/webm" }});
+          const parts = [];
+          rec.ondataavailable = (e) => {{ if (e.data.size > 0) parts.push(e.data); }};
+          rec.onstop = () => {{
+            const blob = new Blob(parts, {{ type: "audio/webm" }});
+            const r = new FileReader();
+            r.onloadend = () => resolve(r.result);
+            r.readAsDataURL(blob);
+          }};
+          rec.start();
+          setTimeout(() => {{ if (rec.state !== "inactive") rec.stop(); }}, ms);
+        }});
+      }}
+
+      document.getElementById("start").onclick = async () => {{
+        try {{
+          let tracks = [];
+          if (captureSpeaker) {{
+            const disp = await navigator.mediaDevices.getDisplayMedia({{ video: true, audio: true }});
+            tracks.push(...disp.getAudioTracks());
+            try {{
+              const mic = await navigator.mediaDevices.getUserMedia({{ audio: true }});
+              tracks.push(...mic.getAudioTracks());
+            }} catch (e) {{}}
+          }} else {{
+            const mic = await navigator.mediaDevices.getUserMedia({{ audio: true }});
+            tracks.push(...mic.getAudioTracks());
+          }}
+
+          if (tracks.length === 0) {{
+            document.getElementById("msg").innerText = "Error: Check 'Share tab/system audio' in the screen share prompt.";
+            return;
+          }}
+
+          stream = new MediaStream(tracks);
+          active = true;
+          sec = 0;
+          document.getElementById("start").disabled = true;
+          document.getElementById("stop").disabled = false;
+          document.getElementById("msg").innerText = "🟢 Recording live! Auto-pushing audio every {interval_sec} seconds...";
+
+          timer = setInterval(() => {{
+            sec++;
+            const m = String(Math.floor(sec / 60)).padStart(2, "0");
+            const s = String(sec % 60).padStart(2, "0");
+            document.getElementById("clk").innerText = m + ":" + s;
+          }}, 1000);
+
+          while (active) {{
+            const dataUrl = await recordSlice(stream, intervalMs);
+            if (dataUrl && dataUrl.includes(",")) {{
+              bc.postMessage({{
+                type: "LIVE_AUDIO_CHUNK",
+                b64_data: dataUrl.split(",")[1],
+                mime_type: "audio/webm"
+              }});
+            }}
+          }}
+        }} catch (err) {{
+          document.getElementById("msg").innerText = "Error: " + err.message;
+        }}
+      }};
+
+      document.getElementById("stop").onclick = () => {{
+        active = false;
+        clearInterval(timer);
+        if (stream) stream.getTracks().forEach(t => t.stop());
+        document.getElementById("start").disabled = false;
+        document.getElementById("stop").disabled = true;
+        document.getElementById("msg").innerText = "⏹️ Stopped.";
+      }};
+    </script>
+    """
+    components.html(html_code, height=160)
 
 if __name__ == "__main__":
     render_live_app()
